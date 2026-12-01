@@ -112,8 +112,9 @@ checkAsync('Cursor uses official install sources and parses the published versio
   assert.strictEqual(cursor.installScript.unixUrl, 'https://cursor.com/install');
 
   let script = "$downloadUrl = 'https://downloads.cursor.com/lab/2026.11.05-86047df/'";
-  const fetchMock = async url => {
+  const fetchMock = async (url, init) => {
     assert.strictEqual(url, cursor.installScript.winUrl);
+    assert(init && init.headers && /curl/i.test(init.headers['User-Agent']), 'Cursor fetch should send CLI User-Agent');
     return { ok: true, text: async () => script };
   };
   assert.deepStrictEqual(
@@ -169,6 +170,7 @@ check('Electron/IPC, packaging, and supply-chain protections are wired into runt
   assert.match(mainSource, /cleanupRuntimeResources\(/);
   assert.match(mainSource, /activeToolOps/);
   assert.match(mainSource, /preDownloadMuseBinaryOnWindows/);
+  assert.match(mainSource, /<!doctype\\s\+html/);
   assert.ok(mainSource.indexOf('createTray();') < mainSource.indexOf('createWindow();'), 'createTray must precede createWindow');
   const muse = BUILTIN_TOOLS.find(tool => tool.id === 'muse');
   assert(muse && muse.installTimeoutMs >= 10 * 60 * 1000, 'Muse CLI should configure extended installTimeoutMs');
@@ -331,10 +333,12 @@ check('agyyolo and cmdcyolo confirmation and reversible management are wired in'
   assert.match(yoloCommonSource, /Get-ManagedState/);
 });
 
-check('buildWindowsPowerShellEnv isolates PS 5.1 from PowerShell 7 PSModulePath pollution', () => {
+check('buildWindowsPowerShellEnv isolates PS 5.1 from PowerShell 7 PSModulePath pollution and normalizes path casing', () => {
   const dirtyEnv = {
-    SystemRoot: 'C:\\Windows',
-    ProgramFiles: 'C:\\Program Files',
+    systemroot: 'C:\\Windows',
+    programfiles: 'C:\\Program Files',
+    path: 'C:\\Tools\\Bin',
+    pathext: '.CMD;.EXE',
     PSMODULEPATH: [
       'C:\\Users\\demo\\Documents\\PowerShell\\Modules',
       'C:\\Program Files\\PowerShell\\Modules',
@@ -346,10 +350,31 @@ check('buildWindowsPowerShellEnv isolates PS 5.1 from PowerShell 7 PSModulePath 
   };
   const cleaned = buildWindowsPowerShellEnv(dirtyEnv);
   assert.strictEqual(cleaned.PSMODULEPATH, undefined);
+  assert.strictEqual(cleaned.path, undefined);
+  assert.strictEqual(cleaned.Path, 'C:\\Tools\\Bin');
+  assert.strictEqual(cleaned.pathext, undefined);
+  assert.strictEqual(cleaned.PATHEXT, '.CMD;.EXE');
   const parts = cleaned.PSModulePath.split(';');
   assert.strictEqual(parts[0].toLowerCase(), 'c:\\windows\\system32\\windowspowershell\\v1.0\\modules');
   assert(parts.some(p => p.toLowerCase() === 'c:\\custom\\mymodules'), 'should keep unrelated custom module paths');
   assert(!parts.some(p => /\\powershell\\(7|modules)/i.test(p)), `PS7 paths must be stripped: ${cleaned.PSModulePath}`);
+});
+
+check('findCommandInPath matches Path and PATHEXT case-insensitively on plain Windows env objects', () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-lower-path-'));
+  try {
+    const winCmd = path.join(temp, 'lower-demo.cmd');
+    fs.writeFileSync(winCmd, '@echo off\r\necho 1.0.0\r\n', 'utf8');
+    const found = findCommandInPath('lower-demo', {
+      platform: 'win32',
+      env: { path: temp, pathext: '.COM;.EXE;.BAT;.CMD' }
+    });
+    assert.strictEqual(found.found, true);
+    assert.strictEqual(found.fullPath, winCmd);
+    assert.strictEqual(found.ext, '.cmd');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
 });
 
 check('decodeProcessBuffer and streaming decoder handle UTF-8 and Windows GBK output without mojibake', () => {

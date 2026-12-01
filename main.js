@@ -1425,11 +1425,18 @@ async function downloadVendorScript(url) {
   if (source.protocol !== 'https:' || source.username || source.password) {
     throw new Error('厂商安装脚本 URL 必须为无凭据的 HTTPS 地址');
   }
-  const response = await fetchWithTimeout(source.href, {}, 30000);
+  // 使用 CLI User-Agent 避免部分站点（如 cursor.com/install）把 Electron net.fetch 识别为浏览器而返回 HTML 落地页
+  const response = await fetchWithTimeout(source.href, {
+    headers: { 'User-Agent': 'curl/8.5.0', 'Accept': '*/*' }
+  }, 30000);
   const finalUrl = new URL(response.url || source.href);
   if (!response.ok) throw new Error(`脚本下载失败（HTTP ${response.status}）`);
   if (finalUrl.protocol !== 'https:' || finalUrl.username || finalUrl.password) {
     throw new Error('厂商脚本重定向必须保持无凭据的 HTTPS 地址');
+  }
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+    throw new Error('厂商脚本地址返回了 HTML 页面而非可执行脚本');
   }
   const announcedSize = Number(response.headers.get('content-length'));
   if (Number.isFinite(announcedSize) && announcedSize > MAX_VENDOR_SCRIPT_BYTES) {
@@ -1460,7 +1467,12 @@ async function downloadVendorScript(url) {
     clearTimeout(bodyTimer);
   }
   if (total === 0) throw new Error('厂商脚本响应为空');
-  return Buffer.concat(chunks, total);
+  const result = Buffer.concat(chunks, total);
+  const head = result.subarray(0, 256).toString('utf8').trimStart();
+  if (/^<!doctype\s+html\b|^<html[\s>]/i.test(head)) {
+    throw new Error('厂商脚本响应内容为 HTML 页面而非可执行脚本');
+  }
+  return result;
 }
 
 function getWindowsPowerShellPath() {
