@@ -1,8 +1,9 @@
 // ===== Electron 主进程入口 =====
-// 依赖：electron（应用框架）、path/fs（文件操作）、child_process（执行系统命令）、os（系统信息）
-const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, Notification, clipboard, shell, nativeImage } = require('electron');
+// 依赖：electron（应用框架）、path/fs（文件操作）、child_process（执行系统命令）、os（系统信息）、crypto（校验）
+const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, Notification, clipboard, shell, nativeImage, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const os = require('os');
 const { pathToFileURL } = require('url');
@@ -37,7 +38,10 @@ const {
   isDirInPath,
   appendDirToPath,
   killProcessTree,
-  spawnDetachedSafely
+  spawnDetachedSafely,
+  decodeProcessBuffer,
+  createProcessOutputDecoder,
+  buildWindowsPowerShellEnv
 } = require('./lib/process-utils');
 const {
   REGISTRIES,
@@ -52,6 +56,9 @@ const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!hasSingleInstanceLock) {
   app.quit();
+} else if (process.platform === 'win32') {
+  // Windows 系统通知需要与打包 appId 一致的 AppUserModelID，确保通知稳定送达与点击聚焦
+  app.setAppUserModelId('com.aicode.tool-updater');
 }
 
 // ===== 设置持久化 =====
@@ -60,6 +67,26 @@ if (!hasSingleInstanceLock) {
 
 let _settingsCache = null; // 内存缓存，null 表示尚未加载
 let _settingsWriteChain = Promise.resolve();
+
+/**
+ * 跨平台原子替换文件（Windows 遇杀软/索引短时占用 EPERM/EBUSY 时自动重试，失败时清理临时文件）
+ */
+async function renameWithRetry(tempPath, targetPath, attempts = 3) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      await fs.promises.rename(tempPath, targetPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const retryable = os.platform() === 'win32' && (err.code === 'EPERM' || err.code === 'EBUSY');
+      if (!retryable || i === attempts - 1) break;
+      await new Promise(r => setTimeout(r, 80 * (i + 1)));
+    }
+  }
+  await fs.promises.unlink(tempPath).catch(() => {});
+  throw lastErr;
+}
 
 /**
  * 获取设置文件的完整路径
@@ -88,54 +115,78 @@ function loadSettings() {
 }
 
 /**
- * 将新设置合并到缓存并串行原子写入磁盘
+ * 将新设置合并到缓存并串行原子写入磁盘（失败时向上抛错并清理临时文件，同时不影响后续写入队列）
  * @param {object} settings - 需要保存的部分设置
  * @returns {Promise<void>}
  */
 function saveSettings(settings) {
   if (_settingsCache === null) loadSettings(); // 确保缓存已初始化
+  const prevCache = { ..._settingsCache };
   _settingsCache = { ..._settingsCache, ...settings };
   const snapshot = JSON.stringify(_settingsCache, null, 2);
   const targetPath = getSettingsPath();
-  _settingsWriteChain = _settingsWriteChain.then(async () => {
+
+  const writePromise = _settingsWriteChain.then(async () => {
     await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-    const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-    await fs.promises.writeFile(tempPath, snapshot, 'utf-8');
-    await fs.promises.rename(tempPath, targetPath);
-  }).catch((err) => {
-    console.error('[settings] 写入失败:', err.message);
+    const tempPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+    try {
+      await fs.promises.writeFile(tempPath, snapshot, 'utf-8');
+      await renameWithRetry(tempPath, targetPath);
+    } catch (err) {
+      await fs.promises.unlink(tempPath).catch(() => {});
+      _settingsCache = prevCache;
+      console.error('[settings] 写入失败:', err.message);
+      throw err;
+    }
   });
-  return _settingsWriteChain;
+  _settingsWriteChain = writePromise.catch(() => {});
+  return writePromise;
 }
 
 // 当前活跃的镜像源 URL，默认使用第一个（npm 官方源）
 let currentRegistry = REGISTRIES[0].url;
 
-// 从持久化配置中恢复用户上次选择的镜像源
-try {
-  const saved = loadSettings();
-  if (saved.registry && isValidRegistryUrl(saved.registry)) {
-    currentRegistry = saved.registry;
-  }
-} catch { /* 首次启动，无配置文件，使用默认值 */ }
+// 从持久化配置中恢复用户上次选择的镜像源（副实例即将退出，跳过无效磁盘读取）
+if (hasSingleInstanceLock) {
+  try {
+    const saved = loadSettings();
+    if (saved.registry && isValidRegistryUrl(saved.registry)) {
+      currentRegistry = saved.registry;
+    }
+  } catch { /* 首次启动，无配置文件，使用默认值 */ }
+}
 
 // ===== 自定义工具持久化 =====
-// 用户自定义的工具列表保存在 userData/custom-tools.json
+// 用户自定义的工具列表保存在 userData/custom-tools.json（带内存缓存，写入时同步更新）
+
+let _customToolsCache = null;
 
 function getCustomToolsPath() {
   return path.join(app.getPath('userData'), 'custom-tools.json');
 }
 
 /**
- * 从磁盘加载自定义工具列表
+ * 从内存缓存或磁盘加载自定义工具列表
  * @returns {object[]} 自定义工具数组，文件不存在时返回空数组
  */
 function loadCustomTools() {
+  if (_customToolsCache !== null) {
+    return _customToolsCache.map(t => ({
+      id: t.id,
+      name: t.name,
+      cmd: t.cmd,
+      pkg: t.pkg,
+      versionArg: t.versionArg
+    }));
+  }
   try {
     const data = JSON.parse(fs.readFileSync(getCustomToolsPath(), 'utf-8'));
-    if (!Array.isArray(data)) return [];
+    if (!Array.isArray(data)) {
+      _customToolsCache = [];
+      return [];
+    }
     // 文件可被手工编辑，只允许保留显式描述字段；未知或执行字段会使记录被拒绝。
-    return data
+    const sanitized = data
       .filter(t => hasOnlyFields(t, ['id', 'name', 'cmd', 'pkg', 'versionArg'])
         && /^custom_\d+$/.test(t.id)
         && isValidToolName(t.name)
@@ -149,21 +200,42 @@ function loadCustomTools() {
         pkg: t.pkg.trim(),
         versionArg: (t.versionArg || '--version').trim()
       }));
+    _customToolsCache = sanitized;
+    return sanitized.map(t => ({
+      id: t.id,
+      name: t.name,
+      cmd: t.cmd,
+      pkg: t.pkg,
+      versionArg: t.versionArg
+    }));
   } catch {
+    _customToolsCache = [];
     return [];
   }
 }
 
 /**
- * 将自定义工具列表原子写入磁盘
+ * 将自定义工具列表原子写入磁盘（失败时清理临时文件）
  * @param {object[]} tools - 要保存的工具数组
  */
 function saveCustomTools(tools) {
   const targetPath = getCustomToolsPath();
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(tools, null, 2), 'utf-8');
-  fs.renameSync(tempPath, targetPath);
+  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(tools, null, 2), 'utf-8');
+    fs.renameSync(tempPath, targetPath);
+    _customToolsCache = tools.map(t => ({
+      id: t.id,
+      name: t.name,
+      cmd: t.cmd,
+      pkg: t.pkg,
+      versionArg: t.versionArg
+    }));
+  } catch (err) {
+    try { fs.unlinkSync(tempPath); } catch { /* 忽略清理失败 */ }
+    throw err;
+  }
 }
 
 /**
@@ -192,9 +264,13 @@ let backgroundTimer = null;   // 后台版本检测定时器引用
 let isQuitting = false;       // 应用正在退出（Cmd+Q / 系统关机等），此时关窗不再拦截为最小化到托盘
 let activeCheckRunId = 0;     // 仅批量检测递增，避免单工具刷新冲掉全量批次
 let latestToolSeq = 0;        // 单项工具检测单调序号，保证新结果不被迟到的旧批次覆盖
-let checkBatchInFlight = false;
+let activeCheckBatches = 0;   // 当前在途的前台批量检测计数（计数而非布尔值，防止重叠批次提前清零）
 let lastCheckBatchAt = 0;
 const CHECK_BATCH_MIN_INTERVAL_MS = 1000;
+const activeInstallChildren = new Set(); // 正在执行的安装/更新/卸载子进程，退出时统一终止进程树
+const activeAbortControllers = new Set(); // 正在进行的流式下载 AbortController，退出时统一中断
+const activeToolOps = new Set();          // 主进程级工具操作锁（防止同工具并发安装/卸载或后台检测干扰）
+const pendingTempDirs = new Set();        // 延迟清理的临时脚本目录，退出时强制清空避免残留
 
 // 应用图标：Windows 用 ICO，macOS/Linux 用 PNG（macOS 的 Tray 不支持 ICO）
 const APP_ICON_PATH = process.platform === 'win32'
@@ -256,11 +332,11 @@ function createWindow(options = {}) {
     }
   });
 
-  // 页面加载完成后显示窗口
+  // 页面加载完成后显示窗口；若托盘未创建成功则忽略启动最小化，防止应用变成不可达的隐藏僵尸进程
   mainWindow.once('ready-to-show', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const settings = loadSettings();
-    if (options.show === true || !settings.startMinimized) mainWindow.show();
+    if (options.show === true || !settings.startMinimized || !tray) mainWindow.show();
   });
 
   // 关闭窗口时最小化到托盘（如果用户开启了该选项且托盘已创建）
@@ -381,21 +457,25 @@ function startBackgroundCheck() {
 
   const intervalMs = hours * 60 * 60 * 1000;
   backgroundTimer = setInterval(async () => {
-    // 若前台正在执行批量检测，跳过本次后台轮询，避免互相抢占与打断用户视图
-    if (checkBatchInFlight) return;
+    // 若前台正在执行批量检测或安装/更新/卸载操作，跳过本次后台轮询，避免互相抢占与读到半成品
+    if (activeCheckBatches > 0 || activeToolOps.size > 0) return;
+    const snapshotRunId = activeCheckRunId;
     try {
-      const runId = beginCheckRun();
       await refreshProcessPath();
+      if (activeCheckBatches > 0 || activeToolOps.size > 0 || activeCheckRunId !== snapshotRunId) return;
       const tools = getAllTools();
       const rawResults = await Promise.all(tools.map(t => runLimitedCheck(() => (
-        isCurrentCheckRun(runId, activeCheckRunId) ? checkToolSafely(t, { silent: true }) : null
+        activeCheckBatches === 0 && activeToolOps.size === 0 && activeCheckRunId === snapshotRunId
+          ? checkToolSafely(t, { silent: true })
+          : null
       ))));
-      if (!isCurrentCheckRun(runId, activeCheckRunId)) return;
+      if (activeCheckBatches > 0 || activeToolOps.size > 0 || activeCheckRunId !== snapshotRunId) return;
       const results = rawResults.filter(Boolean);
+      if (results.length === 0) return;
 
       // 同步最新检测结果到已驻留的主窗口，确保用户打开窗口或点击通知时看到最新状态
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('background-results', { runId, results });
+        mainWindow.webContents.send('background-results', { runId: snapshotRunId, results });
       }
 
       const updatable = results.filter(r => r.needsUpdate);
@@ -412,7 +492,10 @@ function startBackgroundCheck() {
           if (win) {
             const sendHighlight = () => {
               if (!win.isDestroyed()) {
-                win.webContents.send('background-results', { runId, results });
+                // 仅当批次未过期时回放快照，避免点击数小时前的旧通知把过时结果回灌给界面
+                if (activeCheckRunId === snapshotRunId) {
+                  win.webContents.send('background-results', { runId: snapshotRunId, results });
+                }
                 win.webContents.send('highlight-tool', firstUpdatableId);
               }
             };
@@ -445,6 +528,23 @@ function applyLoginItem(openAtLogin) {
   } catch { /* 平台不支持时静默忽略 */ }
 }
 
+function cleanupRuntimeResources() {
+  for (const controller of activeAbortControllers) {
+    try { controller.abort(); } catch { /* ignore */ }
+  }
+  activeAbortControllers.clear();
+
+  for (const child of activeInstallChildren) {
+    try { killProcessTree(child); } catch { /* ignore */ }
+  }
+  activeInstallChildren.clear();
+
+  for (const dir of pendingTempDirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+  pendingTempDirs.clear();
+}
+
 if (hasSingleInstanceLock) {
   app.on('second-instance', () => {
     showOrCreateWindow();
@@ -453,12 +553,14 @@ if (hasSingleInstanceLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     stopBackgroundCheck();
+    cleanupRuntimeResources();
   });
 
   app.whenReady().then(() => {
     configureApplicationMenu();
-    createWindow();
+    // 先创建托盘再创建窗口，确保 ready-to-show 能准确判断托盘是否可用
     createTray();
+    createWindow();
     startBackgroundCheck();
     const settings = loadSettings();
     if (settings.openAtLogin) {
@@ -487,18 +589,34 @@ function sendLog(type, toolId, message) {
   }
 }
 
-// ===== 命令执行工具 =====
+// ===== 网络请求与命令执行工具 =====
 
 const CHECK_TIMEOUT = 30000;
 const HTTP_TIMEOUT = 10000;
 
+/**
+ * 优先走 Electron net.fetch（原生继承 Windows/macOS 系统代理、PAC 与系统根证书）；
+ * 未就绪或单元测试环境自动回退全局 fetch。
+ */
+function httpFetch(url, options = {}) {
+  if (net && typeof net.fetch === 'function' && app && app.isReady()) {
+    return net.fetch(url, options);
+  }
+  return fetch(url, options);
+}
+
 function fetchWithTimeout(url, options = {}, timeoutMs = HTTP_TIMEOUT) {
-  return fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = options.signal
+    ? (typeof AbortSignal.any === 'function' ? AbortSignal.any([options.signal, timeoutSignal]) : options.signal)
+    : timeoutSignal;
+  return httpFetch(url, { ...options, signal });
 }
 
 /**
  * 执行系统命令并返回输出
  * - Windows 下 shell 模式使用 cmd.exe /d /c（禁用注册表 AutoRun 钩子，防止拖慢或污染输出）
+ * - 自动按行解码 UTF-8 / Windows GBK（CP936）输出，防止中文报错乱码与正则失效
  * - 内置超时保护，超时后自动终止整个进程树
  * @param {string} command - 要执行的命令
  * @param {string[]} args - 命令参数
@@ -507,7 +625,8 @@ function fetchWithTimeout(url, options = {}, timeoutMs = HTTP_TIMEOUT) {
  */
 function execCommand(command, args = [], options = {}) {
   return new Promise((resolve, reject) => {
-    const isWin = os.platform() === 'win32';
+    const platform = os.platform();
+    const isWin = platform === 'win32';
     const env = options.env || process.env;
     let child;
     if (isWin && options.shell) {
@@ -522,6 +641,8 @@ function execCommand(command, args = [], options = {}) {
       });
     }
 
+    const stdoutDecoder = createProcessOutputDecoder({ platform });
+    const stderrDecoder = createProcessOutputDecoder({ platform });
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -535,13 +656,19 @@ function execCommand(command, args = [], options = {}) {
     }, timeoutMs);
 
     child.stdout.on('data', (data) => {
-      stdout += data.toString();
-      if (options.onData) options.onData(data.toString());
+      const text = stdoutDecoder.write(data);
+      if (text) {
+        stdout += text;
+        if (options.onData) options.onData(text);
+      }
     });
 
     child.stderr.on('data', (data) => {
-      stderr += data.toString();
-      if (options.onData) options.onData(data.toString());
+      const text = stderrDecoder.write(data);
+      if (text) {
+        stderr += text;
+        if (options.onData) options.onData(text);
+      }
     });
 
     child.on('error', (err) => {
@@ -556,6 +683,16 @@ function execCommand(command, args = [], options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      const outTail = stdoutDecoder.end();
+      const errTail = stderrDecoder.end();
+      if (outTail) {
+        stdout += outTail;
+        if (options.onData) options.onData(outTail);
+      }
+      if (errTail) {
+        stderr += errTail;
+        if (options.onData) options.onData(errTail);
+      }
       if (code !== 0 && !options.ignoreError) {
         const err = new Error(stderr || stdout || `exit code ${code}`);
         err.exitCode = code;
@@ -656,7 +793,7 @@ function refreshProcessPath(options = {}) {
         const output = await execCommand(
           getWindowsPowerShellPath(),
           ['-NoProfile', '-NonInteractive', '-Command', READ_PATH_PS],
-          { shell: false, timeout: 8000 }
+          { shell: false, env: buildWindowsPowerShellEnv(process.env), timeout: 8000 }
         );
         const [machinePath = '', userPath = ''] = output.split(PATH_SPLIT_MARKER);
         const stripBreaks = (v) => v.replace(/[\r\n]+/g, '').trim();
@@ -771,7 +908,8 @@ async function checkLocalVersion(tool, options = {}) {
   }
 
   const cmds = [tool.cmd, ...(tool.altCmds || [])];
-  const checkEnv = tool.checkEnv ? { ...process.env, ...tool.checkEnv } : process.env;
+  const rawCheckEnv = tool.checkEnv ? { ...process.env, ...tool.checkEnv } : process.env;
+  const checkEnv = isWin ? buildWindowsPowerShellEnv(rawCheckEnv) : rawCheckEnv;
 
   // 先在内存中扫描 PATH，过滤出真实存在的可执行项，彻底省去对未安装工具拉起 cmd.exe + where.exe 的子进程风暴
   const located = cmds
@@ -814,33 +952,32 @@ async function checkLocalVersion(tool, options = {}) {
 const REGISTRY_HTTP_TIMEOUT = 6000;
 
 /**
- * 直接向 npm registry 查询包的最新版本（毫秒级，不占用子进程）
+ * 直接向 npm registry 查询包的最新版本（毫秒级，不占用子进程；走 Electron net.fetch 支持系统代理）
  */
 async function fetchLatestFromRegistry(pkg) {
   if (!pkg) return { latest: null, error: '缺少包名' };
   const base = currentRegistry.endsWith('/') ? currentRegistry : `${currentRegistry}/`;
   const url = `${base}${pkg}/latest`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REGISTRY_HTTP_TIMEOUT);
   try {
-    const res = await fetch(url, {
-      signal: controller.signal,
+    const res = await fetchWithTimeout(url, {
       headers: { 'Accept': 'application/vnd.npm.install-v1+json, application/json' }
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    }, REGISTRY_HTTP_TIMEOUT);
+    if (!res.ok) {
+      return { latest: null, status: res.status, error: `HTTP ${res.status}` };
+    }
     const data = await res.json();
-    if (!data || !data.version) throw new Error('响应中无 version 字段');
+    if (!data || !data.version) return { latest: null, status: res.status, error: '响应中无 version 字段' };
     return { latest: String(data.version).trim() };
   } catch (err) {
-    return { latest: null, error: err.name === 'AbortError' ? 'registry 查询超时' : err.message };
-  } finally {
-    clearTimeout(timer);
+    const isTimeout = err && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    return { latest: null, error: isTimeout ? 'registry 查询超时' : err.message };
   }
 }
 
 /**
  * 解析 npm 包的最新精确版本（检测与安装共用）
- * 优先走 HTTPS registry 接口；若私有源不支持 /latest 或需要本地 .npmrc 认证，则回退到 npm view（含 1 次重试）
+ * 优先走 HTTPS registry 接口；若私有源不支持 /latest 或需要本地 .npmrc 认证，则回退到 npm view
+ * （纯网络失败时仅尝试 1 次 npm view 兼顾 .npmrc 独有代理，避免离线场景 2s 退避风暴）
  * @param {string} pkg
  * @returns {Promise<{ latest: string|null, error?: string }>}
  */
@@ -850,10 +987,15 @@ async function resolveNpmLatestVersion(pkg) {
   if (viaHttp.latest && parseSemver(viaHttp.latest)) return viaHttp;
 
   const isWin = os.platform() === 'win32';
+  const needRetry = viaHttp.status === 401 || viaHttp.status === 403 || viaHttp.status === 404 || viaHttp.status === 405;
+  const maxAttempts = needRetry ? 2 : 1;
   let lastErr = viaHttp.error;
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const output = await execCommand('npm', ['view', pkg, 'version', `--registry=${currentRegistry}`], { shell: isWin });
+      const output = await execCommand('npm', ['view', pkg, 'version', `--registry=${currentRegistry}`], {
+        shell: isWin,
+        timeout: 15000
+      });
       const version = extractVersionLine(output);
       if (version && parseSemver(version)) {
         return { latest: version };
@@ -861,8 +1003,8 @@ async function resolveNpmLatestVersion(pkg) {
       lastErr = '响应中无有效 semver 版本号';
     } catch (err) {
       lastErr = err.message;
-      if (attempt < 2) {
-        await new Promise(r => setTimeout(r, 2000));
+      if (attempt < maxAttempts) {
+        await new Promise(r => setTimeout(r, 1500));
       }
     }
   }
@@ -951,17 +1093,226 @@ function beginCheckRun() {
 
 // ===== 安装/更新执行 =====
 
-function buildWindowsChildEnv(baseEnv) {
-  const env = { ...baseEnv };
-  const systemRoot = env.SystemRoot || 'C:\\Windows';
-  const modulePaths = [
-    path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules'),
-    path.join(systemRoot, 'SysWOW64', 'WindowsPowerShell', 'v1.0', 'Modules')
-  ];
-  env.PSModulePath = [...(env.PSModulePath || '').split(';').filter(Boolean), ...modulePaths]
-    .filter((value, index, all) => all.findIndex(item => item.toLowerCase() === value.toLowerCase()) === index)
-    .join(';');
-  return env;
+const MAX_MUSE_BINARY_BYTES = 1024 * 1024 * 1024; // 1 GiB 安全上限
+const MUSE_VERSION_RE = /^\d+\.\d+\.\d+-R\d+(?:\.\d+)?$/;
+
+function assertTrustedHttpsUrl(rawUrl, label) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error(`${label}必须为无凭据的 HTTPS 地址`);
+  }
+  return parsed;
+}
+
+/**
+ * Windows 下为 Muse CLI 预下载大体积原生二进制（~400 MiB）：
+ * - 走 Electron net.fetch 流式直写磁盘，原生支持系统代理，避免 PS 5.1 Invoke-WebRequest -PassThru 在管道模式下
+ *   将 400 MiB 全量缓冲进内存、0 进度输出并撞上 300s 硬超时
+ * - 严格校验 HTTPS 重定向、精确字节数与 SHA-256 哈希，并向日志面板实时推送百分比进度
+ * - 完成后仍交由官方 install.ps1 写入/校验 .muse-launcher.ps1、muse.cmd 与用户 PATH
+ * @returns {Promise<{ handled: boolean, fallback?: boolean, fatalError?: string }>}
+ */
+async function preDownloadMuseBinaryOnWindows(tool) {
+  const channel = ((process.env.MUSE_CHANNEL || 'muse-stable') + '').trim();
+  if (channel !== 'muse-stable' && channel !== 'muse-canary') {
+    return { handled: false, fallback: true };
+  }
+
+  const installDir = (process.env.MUSE_INSTALL_DIR || '').trim()
+    || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'muse');
+  if (!installDir || installDir === path.win32.parse(installDir).root) {
+    return { handled: false, fatalError: `拒绝安装到根目录：${installDir}` };
+  }
+
+  const channelUrl = `https://api.meta.ai/muse-code/channels/${encodeURIComponent(channel)}`;
+  let channelText = '';
+  let channelManifest;
+  try {
+    const res = await fetchWithTimeout(channelUrl, { headers: { Accept: 'application/json' } }, 20000);
+    if (!res.ok) {
+      sendLog('info', tool.id, `预下载阶段获取 channel 信息失败（HTTP ${res.status}），回退官方安装脚本...`);
+      return { handled: false, fallback: true };
+    }
+    assertTrustedHttpsUrl(res.url || channelUrl, 'Muse channel 地址');
+    channelText = await res.text();
+    channelManifest = JSON.parse(channelText);
+  } catch (err) {
+    sendLog('info', tool.id, `预下载阶段获取 channel 失败（${err.message}），回退官方安装脚本...`);
+    return { handled: false, fallback: true };
+  }
+
+  const version = channelManifest && typeof channelManifest.version === 'string'
+    ? channelManifest.version.trim()
+    : '';
+  const manifestUrl = channelManifest && typeof channelManifest.manifest_url === 'string'
+    ? channelManifest.manifest_url.trim()
+    : '';
+  if (!MUSE_VERSION_RE.test(version) || !manifestUrl) {
+    return { handled: false, fallback: true };
+  }
+  try {
+    assertTrustedHttpsUrl(manifestUrl, 'Muse manifest 地址');
+  } catch {
+    return { handled: false, fallback: true };
+  }
+
+  const targetBinary = path.join(installDir, `muse-bin-${version}.exe`);
+  const versionFile = path.join(installDir, '.muse-version');
+  try {
+    const installedVer = fs.existsSync(versionFile) ? fs.readFileSync(versionFile, 'utf-8').trim() : '';
+    if (installedVer === version && fs.existsSync(targetBinary) && fs.statSync(targetBinary).size > 0) {
+      sendLog('info', tool.id, `Muse CLI ${version} 二进制已是最新，跳过大文件下载，继续校验启动器与 PATH...`);
+      return { handled: true };
+    }
+  } catch { /* 继续走下载流程 */ }
+
+  let releaseManifest;
+  try {
+    const res = await fetchWithTimeout(manifestUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'muse-code/launcher-ps-3' }
+    }, 30000);
+    if (res.status === 401 || res.status === 403) {
+      sendLog('info', tool.id, `Muse 二进制清单返回 HTTP ${res.status}（可能需要登录鉴权），回退官方安装脚本...`);
+      return { handled: false, fallback: true };
+    }
+    if (!res.ok) {
+      sendLog('info', tool.id, `获取 Muse 二进制清单失败（HTTP ${res.status}），回退官方安装脚本...`);
+      return { handled: false, fallback: true };
+    }
+    assertTrustedHttpsUrl(res.url || manifestUrl, 'Muse manifest 重定向地址');
+    releaseManifest = await res.json();
+  } catch (err) {
+    sendLog('info', tool.id, `获取 Muse 二进制清单失败（${err.message}），回退官方安装脚本...`);
+    return { handled: false, fallback: true };
+  }
+
+  const archKey = os.arch() === 'arm64' ? 'aarch64_windows' : 'x86_windows';
+  const artifact = releaseManifest && releaseManifest.artifacts && releaseManifest.artifacts[archKey];
+  if (
+    !releaseManifest ||
+    releaseManifest.version !== version ||
+    releaseManifest.checksum_algorithm !== 'sha256' ||
+    !artifact ||
+    typeof artifact.url !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(String(artifact.checksum || '')) ||
+    !Number.isSafeInteger(artifact.size) ||
+    artifact.size <= 0 ||
+    artifact.size > MAX_MUSE_BINARY_BYTES
+  ) {
+    return { handled: false, fallback: true };
+  }
+
+  try {
+    assertTrustedHttpsUrl(artifact.url, 'Muse 安装包地址');
+  } catch {
+    return { handled: false, fallback: true };
+  }
+
+  fs.mkdirSync(installDir, { recursive: true });
+  const stagingPath = path.join(installDir, `.muse-staging-${process.pid}-${Date.now()}.exe`);
+  const controller = new AbortController();
+  activeAbortControllers.add(controller);
+  const timeoutMs = tool.installTimeoutMs || INSTALL_TIMEOUT;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const totalMB = (artifact.size / (1024 * 1024)).toFixed(1);
+  sendLog('info', tool.id, `正在流式下载 Muse CLI ${version}（${totalMB} MB，支持系统代理）...`);
+
+  let writeStream = null;
+  try {
+    const res = await httpFetch(artifact.url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'muse-code/launcher-ps-3' }
+    });
+    if (res.status === 401 || res.status === 403) {
+      sendLog('info', tool.id, `下载 Muse 二进制返回 HTTP ${res.status}，回退官方安装脚本...`);
+      return { handled: false, fallback: true };
+    }
+    if (!res.ok) throw new Error(`下载失败（HTTP ${res.status}）`);
+    assertTrustedHttpsUrl(res.url || artifact.url, 'Muse 安装包重定向地址');
+    const reader = res.body && res.body.getReader ? res.body.getReader() : null;
+    if (!reader) throw new Error('当前运行时不支持流式读取响应');
+
+    writeStream = fs.createWriteStream(stagingPath, { mode: 0o700 });
+    const hash = crypto.createHash('sha256');
+    let downloaded = 0;
+    let lastPct = -1;
+    let lastLogAt = Date.now();
+
+    const writeChunk = (chunk) => new Promise((resolve, reject) => {
+      if (!writeStream.write(chunk)) {
+        writeStream.once('drain', resolve);
+        writeStream.once('error', reject);
+      } else {
+        resolve();
+      }
+    });
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = Buffer.from(value);
+      downloaded += buf.byteLength;
+      if (downloaded > artifact.size) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`下载体积超出清单声明（期望 ${artifact.size} 字节）`);
+      }
+      hash.update(buf);
+      await writeChunk(buf);
+
+      const pct = Math.min(100, Math.floor((downloaded * 100) / artifact.size));
+      const now = Date.now();
+      if (pct >= lastPct + 5 || (pct !== lastPct && now - lastLogAt >= 4000)) {
+        lastPct = pct;
+        lastLogAt = now;
+        const doneMB = (downloaded / (1024 * 1024)).toFixed(1);
+        sendLog('info', tool.id, `下载进度: ${pct}% (${doneMB} MB / ${totalMB} MB)`);
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      writeStream.once('error', reject);
+      writeStream.end(resolve);
+    });
+    writeStream = null;
+
+    if (downloaded !== artifact.size) {
+      throw new Error(`文件大小不匹配：期望 ${artifact.size} 字节，实际 ${downloaded} 字节`);
+    }
+    const actualSha = hash.digest('hex').toLowerCase();
+    if (actualSha !== artifact.checksum.toLowerCase()) {
+      throw new Error('SHA-256 校验失败，已拒绝安装该文件');
+    }
+
+    await renameWithRetry(stagingPath, targetBinary);
+    await fs.promises.writeFile(path.join(installDir, '.muse-release-info.json'), channelText, 'utf-8');
+    await fs.promises.writeFile(versionFile, `${version}\n`, 'utf-8');
+    await fs.promises.writeFile(path.join(installDir, '.muse-channel'), `${channel}\n`, 'utf-8');
+
+    // 清理旧版本 muse-bin-*.exe（正在占用时静默忽略）
+    try {
+      const entries = await fs.promises.readdir(installDir);
+      for (const name of entries) {
+        if (/^muse-bin-.+\.exe$/i.test(name) && name.toLowerCase() !== path.basename(targetBinary).toLowerCase()) {
+          await fs.promises.unlink(path.join(installDir, name)).catch(() => {});
+        }
+      }
+    } catch { /* 忽略清理失败 */ }
+
+    sendLog('success', tool.id, `Muse CLI ${version} 二进制下载并 SHA-256 校验通过，继续执行官方脚本配置启动器与 PATH...`);
+    return { handled: true };
+  } catch (err) {
+    if (writeStream) {
+      try { writeStream.destroy(); } catch { /* ignore */ }
+    }
+    await fs.promises.unlink(stagingPath).catch(() => {});
+    if (isQuitting || (err && err.name === 'AbortError')) {
+      return { handled: false, fatalError: isQuitting ? '应用正在退出，已中断下载' : `Muse 二进制下载超时（${timeoutMs / 1000}s）` };
+    }
+    return { handled: false, fatalError: `Muse 二进制下载失败：${err.message}` };
+  } finally {
+    clearTimeout(timer);
+    activeAbortControllers.delete(controller);
+  }
 }
 
 /**
@@ -975,6 +1326,12 @@ async function doInstallOrUpdate(toolId, actionLabel = '安装') {
   const tool = tools.find(t => t.id === toolId);
   if (!tool) throw new Error('未知工具');
 
+  if (activeToolOps.has(tool.id)) {
+    const msg = `${tool.name} 正在执行其它操作，请稍候再试`;
+    sendLog('error', toolId, msg);
+    return { success: false, message: msg };
+  }
+
   if (tool.supported === false) {
     const msg = `${tool.name} 不支持当前平台（${os.platform()}），无法${actionLabel}`;
     sendLog('error', toolId, msg);
@@ -986,60 +1343,79 @@ async function doInstallOrUpdate(toolId, actionLabel = '安装') {
     return { success: false, message: '缺少安装命令' };
   }
 
-  sendLog('start', tool.id, `开始${actionLabel} ${tool.name} ...`);
+  activeToolOps.add(tool.id);
+  try {
+    sendLog('start', tool.id, `开始${actionLabel} ${tool.name} ...`);
 
-  const isWin = os.platform() === 'win32';
+    const isWin = os.platform() === 'win32';
 
-  // ===== HTTPS 厂商脚本：先完整下载到受限临时文件，再由本地解释器执行 =====
-  if (tool.installScript) {
-    if (tool.id === 'antigravity') {
-      const localStatus = await checkLocalVersion(tool, { silent: true });
-      if (localStatus.installed) {
-        const shellCmd = isWin ? 'cmd.exe' : 'sh';
-        const shellArgs = isWin ? ['/d', '/c', 'agy update'] : ['-c', 'agy update'];
-        return runStreamingCommand(tool, shellCmd, shellArgs, { ...process.env }, {
-          action: '更新', successMsg: `${tool.name} 更新完成`
-        });
+    // ===== HTTPS 厂商脚本：先完整下载到受限临时文件，再由本地解释器执行 =====
+    if (tool.installScript) {
+      if (tool.id === 'antigravity') {
+        const localStatus = await checkLocalVersion(tool, { silent: true });
+        if (localStatus.installed) {
+          const shellCmd = isWin ? 'cmd.exe' : 'agy';
+          const shellArgs = isWin ? ['/d', '/c', 'agy', 'update'] : ['update'];
+          const env = isWin ? buildWindowsPowerShellEnv(process.env) : { ...process.env };
+          return await runStreamingCommand(tool, shellCmd, shellArgs, env, {
+            action: '更新',
+            successMsg: `${tool.name} 更新完成`,
+            timeoutMs: tool.installTimeoutMs
+          });
+        }
       }
+
+      if (tool.id === 'atomcode' && isWin) {
+        await execCommand('taskkill', ['/f', '/im', 'atomcode.exe'], { ignoreError: true, timeout: 5000 }).catch(() => {});
+        await new Promise(resolve => setTimeout(resolve, 800));
+      }
+
+      if (tool.id === 'muse' && isWin) {
+        const pre = await preDownloadMuseBinaryOnWindows(tool);
+        if (pre.fatalError) {
+          sendLog('error', tool.id, pre.fatalError);
+          return { success: false, message: pre.fatalError };
+        }
+      }
+
+      const url = tool.installScript[isWin ? 'winUrl' : 'unixUrl'];
+      if (!url) {
+        const message = `${tool.name} 未提供当前平台的 HTTPS 安装脚本`;
+        sendLog('error', tool.id, message);
+        return { success: false, message };
+      }
+      return await runDownloadedScript(tool, url, {
+        action: actionLabel,
+        successMsg: `${tool.name} ${actionLabel}完成`,
+        timeoutMs: tool.installTimeoutMs
+      });
     }
 
-    if (tool.id === 'atomcode' && isWin) {
-      await execCommand('taskkill', ['/f', '/im', 'atomcode.exe'], { ignoreError: true, timeout: 5000 }).catch(() => {});
-      await new Promise(resolve => setTimeout(resolve, 800));
-    }
-
-    const url = tool.installScript[isWin ? 'winUrl' : 'unixUrl'];
-    if (!url) {
-      const message = `${tool.name} 未提供当前平台的 HTTPS 安装脚本`;
+    // ===== npm 安装类工具：先查询当前 registry（含 npm view 回退），再安装不可变的精确版本 =====
+    const versionInfo = await resolveNpmLatestVersion(tool.pkg);
+    const exactVersion = versionInfo.latest && parseSemver(versionInfo.latest)
+      ? String(versionInfo.latest).trim().replace(/^v/i, '')
+      : null;
+    if (!exactVersion) {
+      const message = `无法从 HTTPS registry 获取有效版本，未执行${actionLabel}：${versionInfo.error || '版本格式无效'}`;
       sendLog('error', tool.id, message);
       return { success: false, message };
     }
-    return runDownloadedScript(tool, url, {
-      action: actionLabel, successMsg: `${tool.name} ${actionLabel}完成`
+    const npmArgs = ['install', '-g', `${tool.pkg}@${exactVersion}`, `--registry=${currentRegistry}`];
+    const shellCmd = isWin ? 'cmd.exe' : 'npm';
+    const shellArgs = isWin ? ['/d', '/c', 'npm', ...npmArgs] : npmArgs;
+    const childEnv = isWin
+      ? buildWindowsPowerShellEnv({ ...process.env, NPM_CONFIG_REGISTRY: currentRegistry })
+      : { ...process.env, NPM_CONFIG_REGISTRY: currentRegistry };
+
+    return await runStreamingCommand(tool, shellCmd, shellArgs, childEnv, {
+      action: actionLabel,
+      successMsg: `${tool.name} ${actionLabel}完成`,
+      timeoutMs: tool.installTimeoutMs
     });
+  } finally {
+    activeToolOps.delete(tool.id);
   }
-
-  // ===== npm 安装类工具：先查询当前 registry（含 npm view 回退），再安装不可变的精确版本 =====
-  const versionInfo = await resolveNpmLatestVersion(tool.pkg);
-  const exactVersion = versionInfo.latest && parseSemver(versionInfo.latest)
-    ? String(versionInfo.latest).trim().replace(/^v/i, '')
-    : null;
-  if (!exactVersion) {
-    const message = `无法从 HTTPS registry 获取有效版本，未执行${actionLabel}：${versionInfo.error || '版本格式无效'}`;
-    sendLog('error', tool.id, message);
-    return { success: false, message };
-  }
-  const installCmd = `npm install -g ${tool.pkg}@${exactVersion} --registry=${currentRegistry}`;
-  const shellCmd = isWin ? 'cmd.exe' : 'sh';
-  const shellArgs = isWin ? ['/d', '/c', installCmd] : ['-c', installCmd];
-  const childEnv = isWin
-    ? buildWindowsChildEnv({ ...process.env, NPM_CONFIG_REGISTRY: currentRegistry })
-    : { ...process.env, NPM_CONFIG_REGISTRY: currentRegistry };
-
-  return runStreamingCommand(tool, shellCmd, shellArgs, childEnv, {
-    action: actionLabel,
-    successMsg: `${tool.name} ${actionLabel}完成`
-  });
 }
 
 // 厂商安装脚本只允许 HTTPS；完整下载后再执行，避免 HTTP 错误/截断响应直接进入 shell 管道。
@@ -1096,7 +1472,7 @@ function getWindowsPowerShellPath() {
   return candidates.find(fs.existsSync) || 'powershell.exe';
 }
 
-async function runDownloadedScript(tool, url, { action, successMsg, args = [] }) {
+async function runDownloadedScript(tool, url, { action, successMsg, args = [], timeoutMs } = {}) {
   let directory;
   try {
     const script = await downloadVendorScript(url);
@@ -1109,10 +1485,17 @@ async function runDownloadedScript(tool, url, { action, successMsg, args = [] })
     const commandArgs = isWin
       ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args]
       : [scriptPath, ...args];
-    const env = isWin ? buildWindowsChildEnv(process.env) : { ...process.env };
-    const result = await runStreamingCommand(tool, command, commandArgs, env, { action, successMsg });
+    const env = isWin ? buildWindowsPowerShellEnv(process.env) : { ...process.env };
+    const result = await runStreamingCommand(tool, command, commandArgs, env, {
+      action,
+      successMsg,
+      timeoutMs: timeoutMs || tool.installTimeoutMs
+    });
+    const dirToClean = directory;
+    pendingTempDirs.add(dirToClean);
     const cleanup = setTimeout(() => {
-      try { fs.rmSync(directory, { recursive: true, force: true }); } catch { /* 下次系统清理临时目录 */ }
+      pendingTempDirs.delete(dirToClean);
+      try { fs.rmSync(dirToClean, { recursive: true, force: true }); } catch { /* 下次系统清理临时目录 */ }
     }, 60000);
     if (cleanup.unref) cleanup.unref();
     directory = null;
@@ -1123,6 +1506,7 @@ async function runDownloadedScript(tool, url, { action, successMsg, args = [] })
     return { success: false, message };
   } finally {
     if (directory) {
+      pendingTempDirs.delete(directory);
       try { fs.rmSync(directory, { recursive: true, force: true }); } catch { /* 忽略临时文件清理错误 */ }
     }
   }
@@ -1130,9 +1514,11 @@ async function runDownloadedScript(tool, url, { action, successMsg, args = [] })
 
 const INSTALL_TIMEOUT = 5 * 60 * 1000;
 
-function runStreamingCommand(tool, shellCmd, shellArgs, env, { action, successMsg }) {
-  const isWin = os.platform() === 'win32';
+function runStreamingCommand(tool, shellCmd, shellArgs, env, { action, successMsg, timeoutMs } = {}) {
+  const platform = os.platform();
+  const isWin = platform === 'win32';
   const adminTip = isWin ? '请尝试右键以管理员身份运行本应用，或检查杀毒软件是否拦截了子进程。' : '请检查执行权限。';
+  const effectiveTimeout = timeoutMs || INSTALL_TIMEOUT;
 
   return new Promise((resolve) => {
     const fail = (msg, extra = {}) => {
@@ -1149,21 +1535,33 @@ function runStreamingCommand(tool, shellCmd, shellArgs, env, { action, successMs
       return;
     }
 
+    activeInstallChildren.add(child);
+    const stdoutDecoder = createProcessOutputDecoder({ platform });
+    const stderrDecoder = createProcessOutputDecoder({ platform });
+
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      activeInstallChildren.delete(child);
       killProcessTree(child);
-      fail(`${action}超时（${INSTALL_TIMEOUT / 1000}s），已终止子进程`);
-    }, INSTALL_TIMEOUT);
+      fail(`${action}超时（${effectiveTimeout / 1000}s），已终止子进程`);
+    }, effectiveTimeout);
 
-    child.stdout.on('data', (data) => sendLog('data', tool.id, data.toString()));
-    child.stderr.on('data', (data) => sendLog('data', tool.id, data.toString()));
+    child.stdout.on('data', (data) => {
+      const text = stdoutDecoder.write(data);
+      if (text) sendLog('data', tool.id, text);
+    });
+    child.stderr.on('data', (data) => {
+      const text = stderrDecoder.write(data);
+      if (text) sendLog('data', tool.id, text);
+    });
 
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      activeInstallChildren.delete(child);
       const isPermError = err.code === 'EPERM' || err.code === 'EACCES';
       fail(isPermError ? `权限被拒绝: ${err.message}。${adminTip}` : `${action}失败: ${err.message}`);
     });
@@ -1172,6 +1570,11 @@ function runStreamingCommand(tool, shellCmd, shellArgs, env, { action, successMs
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      activeInstallChildren.delete(child);
+      const outTail = stdoutDecoder.end();
+      const errTail = stderrDecoder.end();
+      if (outTail) sendLog('data', tool.id, outTail);
+      if (errTail) sendLog('data', tool.id, errTail);
       if (code === 0) {
         sendLog('success', tool.id, successMsg);
         resolve({ success: true });
@@ -1214,78 +1617,92 @@ async function doUninstall(toolId) {
   const tool = tools.find(t => t.id === toolId);
   if (!tool) throw new Error('未知工具');
 
-  if (tool.id === 'atomcode') {
-    sendLog('start', tool.id, `开始卸载 ${tool.name} ...`);
-    const isWin = os.platform() === 'win32';
-    if (isWin) {
-      await execCommand('taskkill', ['/f', '/im', 'atomcode.exe'], { ignoreError: true, timeout: 5000 })
-        .catch(() => {});
-    }
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    const fullPath = path.join(localAppData, 'AtomCode', 'atomcode.exe');
-    const exe = (isWin && fs.existsSync(fullPath)) ? fullPath : tool.cmd;
-    const binPath = await findAtomcodeBinary();
-    const binResult = await runStreamingCommand(tool, exe, ['uninstall', '--yes', '--keep-data'], { ...process.env }, {
-      action: '卸载',
-      successMsg: `${tool.name} 已卸载（保留 ~/.atomcode 用户数据）`
-    });
-    if (binResult.success) {
-      const left = await findAtomcodeBinary([binPath]);
-      if (!left) return binResult;
-      const leftMsg = `${tool.name} 卸载后二进制仍存在（${left}），请手动删除该文件，并从 PATH 中移除对应目录。`;
-      sendLog('error', tool.id, leftMsg);
-      return { success: false, message: leftMsg, docsUrl: SCRIPT_INSTALLED_TOOLS[tool.id].docsUrl, manualUninstall: true };
-    }
-
-    sendLog('info', tool.id, 'atomcode uninstall 不可用，改用已下载的官方卸载脚本 ...');
-    const scriptUrl = isWin
-      ? 'https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/uninstall.ps1'
-      : 'https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/uninstall.sh';
-    const scriptArgs = isWin ? ['-Yes', '-KeepData'] : ['--yes', '--keep-data'];
-    const scriptResult = await runDownloadedScript(tool, scriptUrl, {
-      action: '卸载',
-      successMsg: `${tool.name} 已卸载（保留 ~/.atomcode 用户数据）`,
-      args: scriptArgs
-    });
-    if (scriptResult.success) {
-      const stillThere = await findAtomcodeBinary([binPath]);
-      if (!stillThere) return scriptResult;
-      const leftMsg = `${tool.name} 卸载脚本执行完毕，但二进制仍存在（${stillThere}），可能装在脚本未覆盖的位置。`
-        + '请手动删除该文件，并从 PATH 中移除对应目录。';
-      sendLog('error', tool.id, leftMsg);
-      return { success: false, message: leftMsg, docsUrl: SCRIPT_INSTALLED_TOOLS[tool.id].docsUrl, manualUninstall: true };
-    }
-
-    const docsUrl = SCRIPT_INSTALLED_TOOLS[tool.id].docsUrl;
-    const msg = `${tool.name} 自动卸载失败（${scriptResult.message}）。官方脚本地址：${scriptUrl}`;
-    sendLog('error', tool.id, msg);
-    return { success: false, message: msg, docsUrl, manualUninstall: true };
-  }
-
-  if (SCRIPT_INSTALLED_TOOLS[tool.id]) {
-    const docsUrl = SCRIPT_INSTALLED_TOOLS[tool.id].docsUrl;
-    const msg = `${tool.name} 通过官方安装脚本安装，没有统一的自动卸载命令。请参考官方文档手动卸载：${docsUrl}`;
-    sendLog('error', tool.id, msg);
-    return { success: false, message: msg, docsUrl, manualUninstall: true };
-  }
-
-  if (!tool.pkg) {
-    const msg = `${tool.name} 缺少卸载命令（未配置 npm 包名）`;
-    sendLog('error', tool.id, msg);
+  if (activeToolOps.has(tool.id)) {
+    const msg = `${tool.name} 正在执行其它操作，请稍候再试`;
+    sendLog('error', toolId, msg);
     return { success: false, message: msg };
   }
 
-  sendLog('start', tool.id, `开始卸载 ${tool.name} ...`);
+  activeToolOps.add(tool.id);
+  try {
+    if (tool.id === 'atomcode') {
+      sendLog('start', tool.id, `开始卸载 ${tool.name} ...`);
+      const isWin = os.platform() === 'win32';
+      if (isWin) {
+        await execCommand('taskkill', ['/f', '/im', 'atomcode.exe'], { ignoreError: true, timeout: 5000 })
+          .catch(() => {});
+      }
+      const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      const fullPath = path.join(localAppData, 'AtomCode', 'atomcode.exe');
+      const exe = (isWin && fs.existsSync(fullPath)) ? fullPath : tool.cmd;
+      const binPath = await findAtomcodeBinary();
+      const binResult = await runStreamingCommand(tool, exe, ['uninstall', '--yes', '--keep-data'], { ...process.env }, {
+        action: '卸载',
+        successMsg: `${tool.name} 已卸载（保留 ~/.atomcode 用户数据）`
+      });
+      if (binResult.success) {
+        const left = await findAtomcodeBinary([binPath]);
+        if (!left) return binResult;
+        const leftMsg = `${tool.name} 卸载后二进制仍存在（${left}），请手动删除该文件，并从 PATH 中移除对应目录。`;
+        sendLog('error', tool.id, leftMsg);
+        return { success: false, message: leftMsg, docsUrl: SCRIPT_INSTALLED_TOOLS[tool.id].docsUrl, manualUninstall: true };
+      }
 
-  const isWin = os.platform() === 'win32';
-  const uninstallCmd = `npm uninstall -g ${tool.pkg} --registry=${currentRegistry}`;
-  const shellCmd = isWin ? 'cmd.exe' : 'sh';
-  const shellArgs = isWin ? ['/d', '/c', uninstallCmd] : ['-c', uninstallCmd];
+      sendLog('info', tool.id, 'atomcode uninstall 不可用，改用已下载的官方卸载脚本 ...');
+      const scriptUrl = isWin
+        ? 'https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/uninstall.ps1'
+        : 'https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/uninstall.sh';
+      const scriptArgs = isWin ? ['-Yes', '-KeepData'] : ['--yes', '--keep-data'];
+      const scriptResult = await runDownloadedScript(tool, scriptUrl, {
+        action: '卸载',
+        successMsg: `${tool.name} 已卸载（保留 ~/.atomcode 用户数据）`,
+        args: scriptArgs
+      });
+      if (scriptResult.success) {
+        const stillThere = await findAtomcodeBinary([binPath]);
+        if (!stillThere) return scriptResult;
+        const leftMsg = `${tool.name} 卸载脚本执行完毕，但二进制仍存在（${stillThere}），可能装在脚本未覆盖的位置。`
+          + '请手动删除该文件，并从 PATH 中移除对应目录。';
+        sendLog('error', tool.id, leftMsg);
+        return { success: false, message: leftMsg, docsUrl: SCRIPT_INSTALLED_TOOLS[tool.id].docsUrl, manualUninstall: true };
+      }
 
-  return runStreamingCommand(tool, shellCmd, shellArgs, { ...process.env, NPM_CONFIG_REGISTRY: currentRegistry }, {
-    action: '卸载',
-    successMsg: `${tool.name} 已卸载`
-  });
+      const docsUrl = SCRIPT_INSTALLED_TOOLS[tool.id].docsUrl;
+      const msg = `${tool.name} 自动卸载失败（${scriptResult.message}）。官方脚本地址：${scriptUrl}`;
+      sendLog('error', tool.id, msg);
+      return { success: false, message: msg, docsUrl, manualUninstall: true };
+    }
+
+    if (SCRIPT_INSTALLED_TOOLS[tool.id]) {
+      const docsUrl = SCRIPT_INSTALLED_TOOLS[tool.id].docsUrl;
+      const msg = `${tool.name} 通过官方安装脚本安装，没有统一的自动卸载命令。请参考官方文档手动卸载：${docsUrl}`;
+      sendLog('error', tool.id, msg);
+      return { success: false, message: msg, docsUrl, manualUninstall: true };
+    }
+
+    if (!tool.pkg) {
+      const msg = `${tool.name} 缺少卸载命令（未配置 npm 包名）`;
+      sendLog('error', tool.id, msg);
+      return { success: false, message: msg };
+    }
+
+    sendLog('start', tool.id, `开始卸载 ${tool.name} ...`);
+
+    const isWin = os.platform() === 'win32';
+    const npmArgs = ['uninstall', '-g', tool.pkg, `--registry=${currentRegistry}`];
+    const shellCmd = isWin ? 'cmd.exe' : 'npm';
+    const shellArgs = isWin ? ['/d', '/c', 'npm', ...npmArgs] : npmArgs;
+    const childEnv = isWin
+      ? buildWindowsPowerShellEnv({ ...process.env, NPM_CONFIG_REGISTRY: currentRegistry })
+      : { ...process.env, NPM_CONFIG_REGISTRY: currentRegistry };
+
+    return await runStreamingCommand(tool, shellCmd, shellArgs, childEnv, {
+      action: '卸载',
+      successMsg: `${tool.name} 已卸载`
+    });
+  } finally {
+    activeToolOps.delete(tool.id);
+  }
 }
 
 // 所有 renderer IPC 都必须来自当前窗口加载的本地 index.html 主 frame。
@@ -1302,6 +1719,7 @@ function isTrustedIpcEvent(event) {
 }
 
 function registerTrustedIpcHandler(channel, handler) {
+  if (!hasSingleInstanceLock) return;
   ipcMain.handle(channel, (event, ...args) => {
     if (!isTrustedIpcEvent(event)) {
       throw new Error(`拒绝来自非受信任页面的 IPC 调用：${channel}`);
@@ -1322,7 +1740,7 @@ registerTrustedIpcHandler('check-versions', async () => {
   }
   lastCheckBatchAt = now;
   const runId = beginCheckRun();
-  checkBatchInFlight = true;
+  activeCheckBatches++;
   try {
     await refreshProcessPath();
     const tools = getAllTools();
@@ -1339,7 +1757,7 @@ registerTrustedIpcHandler('check-versions', async () => {
     }));
     return { runId, results: results.filter(Boolean) };
   } finally {
-    checkBatchInFlight = false;
+    activeCheckBatches = Math.max(0, activeCheckBatches - 1);
   }
 });
 
@@ -1376,15 +1794,21 @@ registerTrustedIpcHandler('get-registries', () => REGISTRIES);
 
 registerTrustedIpcHandler('get-current-registry', () => currentRegistry);
 
-registerTrustedIpcHandler('set-registry', (event, url) => {
+registerTrustedIpcHandler('set-registry', async (event, url) => {
   if (!isValidRegistryUrl(url)) {
     const message = '无效的镜像源 URL，请使用无凭据/查询参数的 HTTPS 地址';
     return { success: false, message };
   }
   const normalized = url.trim().endsWith('/') ? url.trim() : `${url.trim()}/`;
+  const prevRegistry = currentRegistry;
   currentRegistry = normalized;
-  saveSettings({ registry: normalized });
-  return { success: true, registry: normalized };
+  try {
+    await saveSettings({ registry: normalized });
+    return { success: true, registry: normalized };
+  } catch (err) {
+    currentRegistry = prevRegistry;
+    return { success: false, message: `保存镜像源配置失败：${err.message}` };
+  }
 });
 
 // ===== 自定义工具 IPC =====
@@ -1430,7 +1854,9 @@ registerTrustedIpcHandler('add-custom-tool', (event, toolConfig) => {
   }
 
   const custom = loadCustomTools();
-  const id = 'custom_' + Date.now();
+  let seqId = Date.now();
+  while (custom.some(t => t.id === `custom_${seqId}`)) seqId++;
+  const id = `custom_${seqId}`;
   const newTool = { id, name, cmd, pkg, versionArg };
   custom.push(newTool);
   saveCustomTools(custom);
@@ -1459,10 +1885,19 @@ registerTrustedIpcHandler('check-environment', async () => {
 
   try { await refreshProcessPath(); } catch { /* 刷新失败不阻断检测 */ }
 
-  const isWin = os.platform() === 'win32';
+  const platform = os.platform();
+  const isWin = platform === 'win32';
+  const nodeLoc = findCommandInPath('node', { platform, env: process.env });
+  const npmLoc = findCommandInPath('npm', { platform, env: process.env });
+  const nodeDirect = nodeLoc.found && (!isWin || nodeLoc.ext === '.exe' || nodeLoc.ext === '.com');
+  const npmDirect = npmLoc.found && (!isWin || npmLoc.ext === '.exe' || npmLoc.ext === '.com');
   const [nodeResult, npmResult] = await Promise.allSettled([
-    execCommand('node', ['-v'], { shell: isWin, timeout: 10000 }),
-    execCommand('npm', ['-v'], { shell: isWin, timeout: 10000 })
+    nodeLoc.found
+      ? execCommand(nodeDirect ? nodeLoc.fullPath : 'node', ['-v'], { shell: !nodeDirect, timeout: 10000 })
+      : Promise.reject(new Error('not found')),
+    npmLoc.found
+      ? execCommand(npmDirect ? npmLoc.fullPath : 'npm', ['-v'], { shell: !npmDirect, timeout: 10000 })
+      : Promise.reject(new Error('not found'))
   ]);
 
   if (nodeResult.status === 'fulfilled') {
@@ -1599,12 +2034,16 @@ const SETTINGS_SCHEMA = {
   startMinimized: (v) => typeof v === 'boolean',
 };
 
-registerTrustedIpcHandler('save-settings', (event, input) => {
+registerTrustedIpcHandler('save-settings', async (event, input) => {
   const newSettings = {};
   for (const [key, isValid] of Object.entries(SETTINGS_SCHEMA)) {
     if (input && key in input && isValid(input[key])) newSettings[key] = input[key];
   }
-  saveSettings(newSettings);
+  try {
+    await saveSettings(newSettings);
+  } catch (err) {
+    return { success: false, message: `保存设置失败：${err.message}` };
+  }
   if ('backgroundCheckHours' in newSettings) {
     startBackgroundCheck();
   }
@@ -1640,7 +2079,7 @@ async function getPowerShellProfiles() {
     const output = await execCommand(
       getWindowsPowerShellPath(),
       ['-NoProfile', '-NonInteractive', '-Command', PROFILE_QUERY_PS],
-      { shell: false, timeout: 8000 }
+      { shell: false, env: buildWindowsPowerShellEnv(process.env), timeout: 8000 }
     );
     const parsed = JSON.parse(output.trim());
     if (parsed && Array.isArray(parsed.paths)) {
@@ -1789,21 +2228,17 @@ registerTrustedIpcHandler('ping-registry', async (event, url) => {
   }
   const pingUrl = url.trim().replace(/\/$/, '') + '/';
   const start = Date.now();
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
   try {
-    let res = await fetch(pingUrl, {
+    let res = await fetchWithTimeout(pingUrl, {
       method: 'HEAD',
-      signal: controller.signal,
       headers: { 'User-Agent': 'npm-registry-ping' }
-    });
+    }, 8000);
     // 部分私有源（Nexus / Verdaccio）不支持根路径 HEAD，回退标准 /-/ping GET 探针
     if (res.status === 405) {
-      res = await fetch(`${pingUrl}-/ping`, {
+      res = await fetchWithTimeout(`${pingUrl}-/ping`, {
         method: 'GET',
-        signal: controller.signal,
         headers: { 'Accept': 'application/json', 'User-Agent': 'npm-registry-ping' }
-      });
+      }, 8000);
       if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
     }
     const ms = Date.now() - start;
@@ -1813,8 +2248,7 @@ registerTrustedIpcHandler('ping-registry', async (event, url) => {
     return { success: true, ms, status: res.status };
   } catch (err) {
     const ms = Date.now() - start;
-    return { success: false, ms, message: err.name === 'AbortError' ? '请求超时（>8s）' : err.message };
-  } finally {
-    clearTimeout(timeout);
+    const isTimeout = err && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    return { success: false, ms, message: isTimeout ? '请求超时（>8s）' : err.message };
   }
 });

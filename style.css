@@ -2,6 +2,7 @@
    Design Tokens
    ======================================== */
 :root {
+  color-scheme: dark;
   --bg: #080c14;
   --surface: rgba(12, 18, 32, 0.85);
   --surface-card: rgba(15, 22, 38, 0.6);
@@ -60,6 +61,11 @@ html, body {
   color: var(--text);
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+}
+
+select option {
+  background-color: #0d1526;
+  color: var(--text);
 }
 
 /* ========================================
@@ -1131,11 +1137,32 @@ body.is-resizing-log * { cursor: row-resize !important; }
   box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.15);
 }
 
-/* ===== Changelog 链接（操作按钮行的图标按钮） ===== */
+/* ===== 单卡刷新 / Changelog 链接（操作按钮行的图标按钮） ===== */
+.tool-actions .btn-refresh,
 .tool-actions .changelog-link {
   flex: none;
   padding-left: 8px;
   padding-right: 8px;
+}
+
+/* ===== 状态过滤无匹配空状态 ===== */
+.tools-empty-state {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 40px 20px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: rgba(12, 18, 32, 0.45);
+  color: var(--text-secondary);
+}
+
+.tools-empty-text {
+  font-size: 13px;
+  color: var(--text-muted);
 }
 
 /* ========================================
@@ -1270,3 +1297,20 @@ body.is-resizing-log * { cursor: row-resize !important; }
 .ping-fast   { color: #34d399; }
 .ping-medium { color: #fbbf24; }
 .ping-slow   { color: #f87171; }
+
+.ping-row-selected {
+  background: rgba(16, 185, 129, 0.12);
+  border-radius: var(--radius-xs);
+  padding: 3px 6px;
+  margin: 0 -6px;
+}
+
+.ping-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.2);
+  color: #34d399;
+  flex-shrink: 0;
+}

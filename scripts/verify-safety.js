@@ -30,7 +30,10 @@ const {
   isDirInPath,
   appendDirToPath,
   killProcessTree,
-  spawnDetachedSafely
+  spawnDetachedSafely,
+  decodeProcessBuffer,
+  createProcessOutputDecoder,
+  buildWindowsPowerShellEnv
 } = require('../lib/process-utils');
 const {
   BUILTIN_TOOLS,
@@ -45,6 +48,7 @@ const htmlSource = fs.readFileSync(path.join(rootDir, 'index.html'), 'utf8');
 const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
 const standaloneAgyyoloSource = fs.readFileSync(path.join(__dirname, 'setup-agyyolo.ps1'), 'utf8');
 const standaloneCmdcyoloSource = fs.readFileSync(path.join(__dirname, 'setup-cmdcyolo.ps1'), 'utf8');
+const yoloCommonSource = fs.readFileSync(path.join(__dirname, 'yolo-profile-common.ps1'), 'utf8');
 
 function extractMainFunction(name) {
   const pattern = new RegExp(`(?:async\\s+)?function ${name}\\([\\s\\S]*?^}`, 'm');
@@ -157,8 +161,17 @@ check('Electron/IPC, packaging, and supply-chain protections are wired into runt
   assert.strictEqual((mainSource.match(/ipcMain\.handle\(/g) || []).length, 1, 'only the guarded registration wrapper may call ipcMain.handle');
   assert.ok((mainSource.match(/registerTrustedIpcHandler\('/g) || []).length >= 20, 'IPC channels use the guarded wrapper');
   assert.doesNotMatch(mainSource, /@latest/);
-  assert.match(mainSource, /npm install -g \$\{tool\.pkg\}@\$\{exactVersion\}/);
+  assert.match(mainSource, /\['install', '-g', `\$\{tool\.pkg\}@\$\{exactVersion\}`/);
   assert.match(mainSource, /MAX_VENDOR_SCRIPT_BYTES/);
+  assert.match(mainSource, /net\.fetch/);
+  assert.match(mainSource, /setAppUserModelId\('com\.aicode\.tool-updater'\)/);
+  assert.match(mainSource, /activeCheckBatches/);
+  assert.match(mainSource, /cleanupRuntimeResources\(/);
+  assert.match(mainSource, /activeToolOps/);
+  assert.match(mainSource, /preDownloadMuseBinaryOnWindows/);
+  assert.ok(mainSource.indexOf('createTray();') < mainSource.indexOf('createWindow();'), 'createTray must precede createWindow');
+  const muse = BUILTIN_TOOLS.find(tool => tool.id === 'muse');
+  assert(muse && muse.installTimeoutMs >= 10 * 60 * 1000, 'Muse CLI should configure extended installTimeoutMs');
   assert.doesNotMatch(mainSource, /(?:curl|irm|Invoke-RestMethod)[^\n]{0,300}\|\s*(?:bash|sh|iex)/i);
   assert.match(mainSource, /hasOnlyFields\(t, \['id', 'name', 'cmd', 'pkg', 'versionArg'\]\)/);
   assert.match(mainSource, /hasOnlyFields\(toolConfig, \['name', 'cmd', 'pkg', 'versionArg'\]\)/);
@@ -306,12 +319,56 @@ check('agyyolo and cmdcyolo confirmation and reversible management are wired in'
   assert.match(mainSource, /profileResultsSucceeded\(results\)/);
   assert.match(rendererSource, /btn-remove-agyyolo/);
   for (const psSource of [standaloneAgyyoloSource, standaloneCmdcyoloSource]) {
-    assert.match(psSource, /Read-Host '确认写入请输入 YES/);
     assert.match(psSource, /\[switch\]\$Remove/);
-    assert.match(psSource, /Write-ProfileAtomically/);
+    assert.match(psSource, /yolo-profile-common\.ps1/);
+    assert.match(psSource, /Invoke-YoloProfileSetup/);
     assert.doesNotMatch(psSource, /New-Item[^\n]*-LiteralPath/);
-    assert.match(psSource, /Get-ManagedState/);
   }
+  assert.match(yoloCommonSource, /Read-Host '确认写入请输入 YES/);
+  assert.match(yoloCommonSource, /\[switch\]\$Remove/);
+  assert.match(yoloCommonSource, /Write-ProfileAtomically/);
+  assert.doesNotMatch(yoloCommonSource, /New-Item[^\n]*-LiteralPath/);
+  assert.match(yoloCommonSource, /Get-ManagedState/);
+});
+
+check('buildWindowsPowerShellEnv isolates PS 5.1 from PowerShell 7 PSModulePath pollution', () => {
+  const dirtyEnv = {
+    SystemRoot: 'C:\\Windows',
+    ProgramFiles: 'C:\\Program Files',
+    PSMODULEPATH: [
+      'C:\\Users\\demo\\Documents\\PowerShell\\Modules',
+      'C:\\Program Files\\PowerShell\\Modules',
+      'C:\\Program Files\\PowerShell\\7\\Modules',
+      'C:\\Program Files\\PowerShell\\7-preview\\Modules',
+      'C:\\Custom\\MyModules',
+      'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules'
+    ].join(';')
+  };
+  const cleaned = buildWindowsPowerShellEnv(dirtyEnv);
+  assert.strictEqual(cleaned.PSMODULEPATH, undefined);
+  const parts = cleaned.PSModulePath.split(';');
+  assert.strictEqual(parts[0].toLowerCase(), 'c:\\windows\\system32\\windowspowershell\\v1.0\\modules');
+  assert(parts.some(p => p.toLowerCase() === 'c:\\custom\\mymodules'), 'should keep unrelated custom module paths');
+  assert(!parts.some(p => /\\powershell\\(7|modules)/i.test(p)), `PS7 paths must be stripped: ${cleaned.PSModulePath}`);
+});
+
+check('decodeProcessBuffer and streaming decoder handle UTF-8 and Windows GBK output without mojibake', () => {
+  const utf8Buf = Buffer.from('检测成功 1.2.3\n', 'utf8');
+  assert.strictEqual(decodeProcessBuffer(utf8Buf, { platform: 'win32' }), '检测成功 1.2.3\n');
+
+  // GBK 编码的 "不是内部或外部命令"
+  const gbkBytes = Buffer.from([0xb2, 0xbb, 0xca, 0xc7, 0xc4, 0xda, 0xb2, 0xbf, 0xbb, 0xf2, 0xcd, 0xe2, 0xb2, 0xbf, 0xc3, 0xfc, 0xc1, 0xee]);
+  const decoded = decodeProcessBuffer(gbkBytes, { platform: 'win32' });
+  assert.strictEqual(decoded, '不是内部或外部命令');
+
+  // 跨 chunk 切分 UTF-8 与 GBK 多字节字符时不应产生截断乱码
+  const stream = createProcessOutputDecoder({ platform: 'win32' });
+  const splitOut = stream.write(utf8Buf.subarray(0, 4))
+    + stream.write(utf8Buf.subarray(4))
+    + stream.write(gbkBytes.subarray(0, 5))
+    + stream.write(Buffer.concat([gbkBytes.subarray(5), Buffer.from('\r\n')]))
+    + stream.end();
+  assert.strictEqual(splitOut, '检测成功 1.2.3\n不是内部或外部命令\r\n');
 });
 
 check('agyyolo install/remove preserves user content and is idempotent', () => {

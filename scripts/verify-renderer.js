@@ -227,11 +227,18 @@ globalThis.__test = {
   uninstallTool,
   installAll,
   updateTool,
+  refreshSingleCard,
+  renderSkeletonFromTools,
+  getToolName,
+  stripAnsi,
+  appendLog,
+  getLogEntries: () => logEntries,
   mergeToolResult,
   highlightToolCard,
   saveCustomRegistry,
   saveCustomTool,
   measureAllRegistries,
+  autoSelectFastestRegistry,
   renderTools,
   getToolsData: () => toolsData,
   setToolsData: (v) => { toolsData = v; },
@@ -398,6 +405,67 @@ async function run() {
     assert.strictEqual(banner.classList.contains('env-banner-warning'), false);
     assert.strictEqual(bannerText.children.length, 1);
     assert.strictEqual(bannerText.children[0].textContent, '打开 Node.js 官网');
+  });
+
+  await runCase('appendLog strips ANSI escapes, splits CR progress lines, and handles >MAX_LOG_ENTRIES safely', async () => {
+    const { test } = createRendererHarness();
+    test.appendLog('data', 'muse', '\x1b[32mDownloading 50%\x1b[0m\r\x1b[32mDownloading 100%\x1b[0m\n');
+    const entries = test.getLogEntries();
+    assert.strictEqual(entries.length, 2);
+    assert.strictEqual(entries[0].message, 'Downloading 50%');
+    assert.strictEqual(entries[1].message, 'Downloading 100%');
+
+    const huge = Array.from({ length: 2050 }, (_, i) => `line-${i}`).join('\n');
+    test.appendLog('data', 'system', huge);
+    assert.strictEqual(test.getLogEntries().length, 2000);
+    assert.strictEqual(test.getLogEntries()[0].message, 'line-50');
+    assert.strictEqual(test.getLogEntries()[1999].message, 'line-2049');
+  });
+
+  await runCase('renderSkeletonFromTools caches tool names and populates log tool filter immediately', async () => {
+    const { test, getEl } = createRendererHarness({
+      getTools: async () => [
+        { id: 'muse', name: 'Muse CLI', icon: '🎭' },
+        { id: 'antigravity', name: 'Antigravity CLI', icon: '🪐' }
+      ]
+    });
+    await test.renderSkeletonFromTools();
+    assert.strictEqual(test.getToolName('muse'), 'Muse CLI');
+    assert.strictEqual(test.getToolName('antigravity'), 'Antigravity CLI');
+    const toolFilter = getEl('log-filter-tool');
+    assert(toolFilter.options.some(o => o.value === 'muse' && o.textContent === 'Muse CLI'));
+  });
+
+  await runCase('renderTools displays error tooltip, per-card refresh button, and empty-state reset when filter matches none', async () => {
+    const { test, getEl } = createRendererHarness();
+    test.setToolsData([
+      { id: 'muse', name: 'Muse CLI', installed: true, currentVersion: '1.4.25', latestVersion: null, error: 'HTTP 503', supported: true, seq: 1 }
+    ]);
+    test.renderTools();
+    const grid = getEl('tools-grid');
+    assert.strictEqual(grid.children.length, 1);
+    assert.match(grid.children[0].innerHTML, /title="HTTP 503"/);
+    assert.match(grid.children[0].innerHTML, /btn-refresh/);
+
+    test.setStatsFilter('update');
+    test.renderTools();
+    assert.strictEqual(grid.children.length, 1);
+    assert.strictEqual(grid.children[0].className, 'tools-empty-state');
+    assert.match(grid.children[0].innerHTML, /btn-reset-filter/);
+  });
+
+  await runCase('autoSelectFastestRegistry renders speed table and highlights chosen registry in modal', async () => {
+    let chosen = '';
+    const { test, getEl } = createRendererHarness({
+      pingRegistry: async (url) => ({ success: true, ms: url.includes('npmmirror') ? 35 : 220 }),
+      setRegistry: async (url) => { chosen = url; return { success: true, registry: url }; }
+    });
+    await test.autoSelectFastestRegistry();
+    assert.strictEqual(chosen, 'https://registry.npmmirror.com/');
+    const speedBox = getEl('registry-speed-results');
+    assert.strictEqual(speedBox.style.display, 'block');
+    assert.match(speedBox.innerHTML, /ping-row-selected/);
+    assert.match(speedBox.innerHTML, /已切换/);
   });
 
   if (failed > 0) {

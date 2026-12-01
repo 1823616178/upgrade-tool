@@ -1,9 +1,11 @@
 // ===== 状态变量 =====
 let toolsData = [];
+/** 预加载的工具名称映射，确保首屏流式检测阶段日志与工具筛选下拉框也能显示友好名称 */
+const toolMetaMap = new Map();
 let isChecking = false;
 let latestCheckRunId = 0;
 /**
- * 工具级操作锁：维护“正在操作”的工具 ID -> 操作类型（'update' | 'install' | 'uninstall'）
+ * 工具级操作锁：维护“正在操作”的工具 ID -> 操作类型（'update' | 'install' | 'uninstall' | 'check'）
  * 单个工具执行期间仅锁定自身卡片，其它工具仍可独立操作；直到新版本回查完成后才解锁
  */
 const updatingTools = new Map();
@@ -216,7 +218,12 @@ function initLogResizer() {
 async function renderSkeletonFromTools() {
   try {
     const tools = await window.electronAPI.getTools();
+    toolMetaMap.clear();
+    for (const t of tools) {
+      if (t && t.id) toolMetaMap.set(t.id, t);
+    }
     renderSkeleton(tools);
+    updateLogToolFilter();
   } catch (err) {
     appendLog('error', 'system', `加载工具列表失败: ${err.message}`);
     renderSkeleton([]);
@@ -262,7 +269,12 @@ function bindEvents() {
     if (btn.classList.contains('btn-update'))          updateTool(btn.dataset.id);
     else if (btn.classList.contains('btn-install'))    installTool(btn.dataset.id);
     else if (btn.classList.contains('btn-uninstall'))  uninstallTool(btn.dataset.id);
+    else if (btn.classList.contains('btn-refresh'))    refreshSingleCard(btn.dataset.id);
     else if (btn.classList.contains('btn-remove'))     removeCustomTool(btn.dataset.id);
+    else if (btn.classList.contains('btn-reset-filter')) {
+      statsFilter = null;
+      renderTools();
+    }
     else if (btn.classList.contains('changelog-link') && btn.dataset.url) {
       window.electronAPI.openExternal(btn.dataset.url);
     }
@@ -341,6 +353,7 @@ function bindEvents() {
  */
 function mergeToolResult(result) {
   if (!result || !result.id) return false;
+  toolMetaMap.set(result.id, result);
   const idx = toolsData.findIndex(t => t.id === result.id);
   if (idx !== -1) {
     const existingSeq = Number(toolsData[idx].seq) || 0;
@@ -544,6 +557,11 @@ async function openSettings() {
     checkMinimizeTray.checked = settings.minimizeToTray !== false;
     checkOpenAtLogin.checked = !!settings.openAtLogin;
     checkStartMinimized.checked = !!settings.startMinimized;
+    const speedResults = document.getElementById('registry-speed-results');
+    if (speedResults) {
+      speedResults.style.display = 'none';
+      speedResults.innerHTML = '';
+    }
     settingsOverlay.style.display = 'flex';
   } catch (err) {
     appendLog('error', 'system', `加载设置失败: ${err.message}`);
@@ -560,7 +578,11 @@ async function saveSettingsFromUI() {
     const minimizeToTray = checkMinimizeTray.checked;
     const openAtLogin = checkOpenAtLogin.checked;
     const startMinimized = checkStartMinimized.checked;
-    await window.electronAPI.saveSettings({ backgroundCheckHours, minimizeToTray, openAtLogin, startMinimized });
+    const res = await window.electronAPI.saveSettings({ backgroundCheckHours, minimizeToTray, openAtLogin, startMinimized });
+    if (res && res.success === false) {
+      appendLog('error', 'system', res.message || '保存设置失败');
+      return;
+    }
     closeSettings();
     appendLog('success', 'system', `设置已保存：后台检测 ${backgroundCheckHours === 0 ? '已关闭' : `每 ${backgroundCheckHours} 小时`}，托盘最小化 ${minimizeToTray ? '开' : '关'}，开机自启 ${openAtLogin ? '开' : '关'}，启动最小化 ${startMinimized ? '开' : '关'}`);
   } catch (err) {
@@ -680,7 +702,7 @@ function classifyTool(tool) {
 function buildActionsHtml(tool, cls) {
   const id = escapeHtml(tool.id);
   const busyAction = updatingTools.get(tool.id);
-  const locked = (busyAction || isBatchRunning) ? 'disabled' : '';
+  const locked = (busyAction || isBatchRunning || isChecking) ? 'disabled' : '';
   const spinner = '<span class="spinner"></span>';
 
   let actionBtn;
@@ -701,6 +723,9 @@ function buildActionsHtml(tool, cls) {
     ? `<button class="btn btn-danger-ghost btn-uninstall btn-sm" data-id="${id}" ${locked}>${uninstallLabel}</button>`
     : '';
 
+  const refreshLabel = busyAction === 'check' ? spinner : '🔄';
+  const refreshBtn = `<button class="btn btn-ghost btn-sm btn-refresh" data-id="${id}" ${locked} title="重新检测 ${escapeHtml(tool.name)}" type="button">${refreshLabel}</button>`;
+
   const changelogUrl = tool.docsUrl || (tool.pkg ? `https://www.npmjs.com/package/${tool.pkg}` : '');
   const changelogLink = changelogUrl
     ? `<button class="btn btn-ghost btn-sm changelog-link" data-url="${escapeHtml(changelogUrl)}" title="查看 ${escapeHtml(tool.name)} 更新说明" type="button">🔗</button>`
@@ -710,7 +735,7 @@ function buildActionsHtml(tool, cls) {
     ? `<button class="btn btn-danger-ghost btn-remove btn-sm" data-id="${id}" ${locked} title="移除此自定义工具">🗑️</button>`
     : '';
 
-  return actionBtn + uninstallBtn + changelogLink + removeBtn;
+  return actionBtn + uninstallBtn + refreshBtn + changelogLink + removeBtn;
 }
 
 function getToolStates() {
@@ -744,10 +769,12 @@ function renderTools() {
   const { ranked, stats, updateCount, installCount } = getToolStates();
   ranked.sort((a, b) => a.cls.rank - b.cls.rank);
 
+  let visibleCards = 0;
   for (let cardIdx = 0; cardIdx < ranked.length; cardIdx++) {
     const { tool, cls } = ranked[cardIdx];
 
     if (statsFilter && cls.stat !== statsFilter) continue;
+    visibleCards++;
 
     const isBusy = updatingTools.has(tool.id);
     const card = document.createElement('div');
@@ -755,7 +782,8 @@ function renderTools() {
     card.dataset.id = tool.id;
 
     const statusClass = isBusy ? 'status-updating' : cls.statusClass;
-    const statusText = isBusy ? '执行中' : cls.statusText;
+    const statusText = isBusy ? (updatingTools.get(tool.id) === 'check' ? '检测中' : '执行中') : cls.statusText;
+    const statusTitle = !isBusy && tool.error ? ` title="${escapeHtml(tool.error)}"` : '';
     const latestClass = cls.canUpdate ? 'version-value version-highlight' : 'version-value';
 
     card.innerHTML = `
@@ -763,7 +791,7 @@ function renderTools() {
       <div class="tool-card-body">
         <div class="tool-header">
           <h3 class="tool-name">${buildToolTitleHtml(tool)}</h3>
-          <span class="tool-status ${statusClass}">${statusText}</span>
+          <span class="tool-status ${statusClass}"${statusTitle}>${statusText}</span>
         </div>
         <div class="version-info">
           <div class="version-item">
@@ -782,6 +810,16 @@ function renderTools() {
 
     toolsGrid.appendChild(card);
     if (animateIn) card.style.animationDelay = `${cardIdx * 30}ms`;
+  }
+
+  if (toolsData.length > 0 && visibleCards === 0 && statsFilter) {
+    const empty = document.createElement('div');
+    empty.className = 'tools-empty-state';
+    empty.innerHTML = `
+      <div class="tools-empty-text">当前筛选条件下没有匹配的工具</div>
+      <button type="button" class="btn btn-tool btn-sm btn-reset-filter">显示全部工具</button>
+    `;
+    toolsGrid.appendChild(empty);
   }
 
   syncToolbarButtons({ updateCount, installCount });
@@ -860,14 +898,19 @@ function setToolBusy(toolId, actionType) {
   const status = card.querySelector('.tool-status');
   if (status) {
     status.className = 'tool-status status-updating';
-    status.textContent = '执行中';
+    status.textContent = actionType === 'check' ? '检测中' : '执行中';
+    status.title = '';
   }
-  const targetSelector = actionType === 'uninstall' ? '.btn-uninstall' : '.btn-update, .btn-install';
+  const targetSelector = actionType === 'uninstall'
+    ? '.btn-uninstall'
+    : actionType === 'check'
+      ? '.btn-refresh'
+      : '.btn-update, .btn-install';
   const actionBtn = card.querySelector(targetSelector);
   if (actionBtn) {
     actionBtn.innerHTML = '<span class="spinner"></span>';
   }
-  card.querySelectorAll('.btn-update, .btn-install, .btn-uninstall, .btn-remove').forEach(btn => {
+  card.querySelectorAll('.btn-update, .btn-install, .btn-uninstall, .btn-refresh, .btn-remove').forEach(btn => {
     btn.disabled = true;
   });
 }
@@ -877,9 +920,21 @@ function clearToolBusy(toolId) {
   syncToolbarButtons();
 }
 
+// ===== 单卡片刷新 =====
+async function refreshSingleCard(toolId) {
+  if (!toolId || updatingTools.has(toolId) || isBatchRunning || isChecking) return;
+  setToolBusy(toolId, 'check');
+  try {
+    await refreshSingleTool(toolId, { rerender: false });
+  } finally {
+    clearToolBusy(toolId);
+    renderTools();
+  }
+}
+
 // ===== 更新单个工具 =====
 async function updateTool(toolId) {
-  if (updatingTools.has(toolId) || isBatchRunning) return;
+  if (updatingTools.has(toolId) || isBatchRunning || isChecking) return;
   setToolBusy(toolId, 'update');
 
   try {
@@ -895,7 +950,7 @@ async function updateTool(toolId) {
 
 // ===== 安装单个工具 =====
 async function installTool(toolId) {
-  if (updatingTools.has(toolId) || isBatchRunning) return;
+  if (updatingTools.has(toolId) || isBatchRunning || isChecking) return;
   setToolBusy(toolId, 'install');
 
   try {
@@ -957,7 +1012,7 @@ async function openPowerShell() {
 
 // ===== 卸载单个工具 =====
 async function uninstallTool(toolId) {
-  if (updatingTools.has(toolId) || isBatchRunning) return;
+  if (updatingTools.has(toolId) || isBatchRunning || isChecking) return;
   const tool = toolsData.find(t => t.id === toolId) || {};
   const name = tool.name || getToolName(toolId);
   const safeName = escapeHtml(name);
@@ -1016,6 +1071,7 @@ async function removeCustomTool(toolId) {
   try {
     await window.electronAPI.removeCustomTool(toolId);
     appendLog('info', 'system', `自定义工具 "${name}" 已移除`);
+    toolMetaMap.delete(toolId);
     toolsData = toolsData.filter(t => t.id !== toolId);
     renderTools();
   } catch (err) {
@@ -1046,7 +1102,7 @@ async function runBatch(ids, button, action, { verb, actionType, idleHtml }) {
   isBatchRunning = true;
   syncToolbarButtons();
   // 锁定所有卡片操作按钮，避免批量执行期间插入其它操作
-  toolsGrid.querySelectorAll('.btn-update, .btn-install, .btn-uninstall, .btn-remove').forEach(btn => {
+  toolsGrid.querySelectorAll('.btn-update, .btn-install, .btn-uninstall, .btn-refresh, .btn-remove').forEach(btn => {
     btn.disabled = true;
   });
   appendLog('start', 'system', `开始一键${verb} ${ids.length} 个工具...`);
@@ -1087,17 +1143,37 @@ async function refreshSingleTool(toolId, { rerender = true } = {}) {
 }
 
 // ===== 日志相关 =====
+// 剥离 ANSI 终端颜色码 / OSC 控制序列，避免 npm 与官方安装脚本输出在日志面板显示原始转义符
+const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g;
+
+function stripAnsi(text) {
+  return String(text || '').replace(ANSI_ESCAPE_RE, '');
+}
+
 function clearLog() {
   logEntries.length = 0;
   renderLogs();
 }
 
 function appendLog(type, toolId, message, time) {
-  if (!message || message.trim() === '') return;
+  if (!message || String(message).trim() === '') return;
 
+  const cleaned = stripAnsi(message);
   const stamp = time || new Date().toLocaleTimeString();
-  const lines = message.split(/\r?\n/).filter(line => line.trim() !== '');
+  // 同时按 \r?\n 与独立 \r 拆分，避免进度条回车覆盖拼接成超长单行
+  const lines = cleaned.split(/\r?\n|\r/).map(l => l.trimEnd()).filter(line => line.trim() !== '');
   if (lines.length === 0) return;
+
+  // 单次传入超过上限时直接截尾后重绘，保证 logEntries 与 DOM 严格同步
+  if (lines.length >= MAX_LOG_ENTRIES) {
+    const tail = lines.slice(-MAX_LOG_ENTRIES);
+    logEntries.length = 0;
+    for (const line of tail) {
+      logEntries.push({ type, toolId, message: line, time: stamp });
+    }
+    renderLogs();
+    return;
+  }
 
   const stickToBottom = isLogScrolledToBottom();
 
@@ -1125,7 +1201,7 @@ function appendLog(type, toolId, message, time) {
     logContainer.removeChild(logContainer.firstChild);
   }
   if (added > 0) logContainer.appendChild(fragment);
-  visibleLogCount = visibleLogCount - dropped + added;
+  visibleLogCount = Math.max(0, visibleLogCount - dropped + added);
 
   if (visibleLogCount === 0) {
     renderLogEmptyState();
@@ -1185,7 +1261,8 @@ function updateLogToolFilter() {
   if (!logFilterTool) return;
   const current = logFilterTool.value;
   logFilterTool.innerHTML = '<option value="">全部工具</option><option value="system">SYSTEM</option>';
-  for (const t of toolsData) {
+  const list = toolsData.length > 0 ? toolsData : [...toolMetaMap.values()];
+  for (const t of list) {
     const opt = document.createElement('option');
     opt.value = t.id;
     opt.textContent = t.name;
@@ -1269,7 +1346,7 @@ async function exportVersionReport() {
 
 // ===== 工具函数 =====
 function getToolName(toolId) {
-  const tool = toolsData.find(t => t.id === toolId);
+  const tool = toolsData.find(t => t.id === toolId) || toolMetaMap.get(toolId);
   return tool ? tool.name : toolId.toUpperCase();
 }
 
@@ -1300,7 +1377,8 @@ function updateSingleCard(tool) {
   const statusEl = existing.querySelector('.tool-status');
   if (statusEl) {
     statusEl.className = `tool-status ${isBusy ? 'status-updating' : cls.statusClass}`;
-    statusEl.textContent = isBusy ? '执行中' : cls.statusText;
+    statusEl.textContent = isBusy ? (updatingTools.get(tool.id) === 'check' ? '检测中' : '执行中') : cls.statusText;
+    statusEl.title = !isBusy && tool.error ? tool.error : '';
   }
 
   const keepAnim = existing.classList.contains('animate-in') ? ' animate-in' : '';
@@ -1425,6 +1503,25 @@ async function measureAllRegistries() {
   );
 }
 
+function renderRegistrySpeedResults(results, selectedUrl = '') {
+  const speedResults = document.getElementById('registry-speed-results');
+  if (!speedResults) return;
+  speedResults.style.display = 'block';
+  speedResults.innerHTML = results.map(r => {
+    const ms = r.ms != null ? `${r.ms}ms` : '—';
+    const level = r.success && r.ms < 300 ? 'fast' : r.success && r.ms < 1000 ? 'medium' : 'slow';
+    const icon = r.success ? (level === 'fast' ? '🟢' : level === 'medium' ? '🟡' : '🔴') : '❌';
+    const isSelected = selectedUrl && r.url === selectedUrl;
+    const badge = isSelected ? '<span class="ping-badge">已切换</span>' : '';
+    return `<div class="ping-row${isSelected ? ' ping-row-selected' : ''}">
+      <span class="ping-icon">${icon}</span>
+      <span class="ping-name" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span>
+      ${badge}
+      <span class="ping-ms ping-${level}">${r.success ? ms : escapeHtml(r.message || '超时')}</span>
+    </div>`;
+  }).join('');
+}
+
 async function pingAllRegistries() {
   const speedResults = document.getElementById('registry-speed-results');
   if (!speedResults) return;
@@ -1436,17 +1533,7 @@ async function pingAllRegistries() {
 
   try {
     const results = await measureAllRegistries();
-
-    speedResults.innerHTML = results.map(r => {
-      const ms = r.ms != null ? `${r.ms}ms` : '—';
-      const level = r.success && r.ms < 300 ? 'fast' : r.success && r.ms < 1000 ? 'medium' : 'slow';
-      const icon = r.success ? (level === 'fast' ? '🟢' : level === 'medium' ? '🟡' : '🔴') : '❌';
-      return `<div class="ping-row">
-        <span class="ping-icon">${icon}</span>
-        <span class="ping-name" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span>
-        <span class="ping-ms ping-${level}">${r.success ? ms : escapeHtml(r.message || '超时')}</span>
-      </div>`;
-    }).join('');
+    renderRegistrySpeedResults(results);
   } catch (err) {
     speedResults.innerHTML = `<div class="ping-error">测速失败: ${escapeHtml(err.message)}</div>`;
   } finally {
@@ -1455,23 +1542,34 @@ async function pingAllRegistries() {
 }
 
 async function autoSelectFastestRegistry() {
+  const speedResults = document.getElementById('registry-speed-results');
   const btnAuto = document.getElementById('btn-auto-registry');
   if (btnAuto) { btnAuto.disabled = true; btnAuto.textContent = '选择中...'; }
+  if (speedResults) {
+    speedResults.style.display = 'block';
+    speedResults.innerHTML = '<div class="ping-loading">正在测速并自动选择最快镜像源...</div>';
+  }
   try {
     const results = await measureAllRegistries();
     const fastest = results.filter(r => r.success).sort((a, b) => a.ms - b.ms)[0];
     if (!fastest) {
+      renderRegistrySpeedResults(results);
       appendLog('error', 'system', '所有镜像源测速失败，无法自动选择');
       return;
     }
     const result = await window.electronAPI.setRegistry(fastest.url);
     if (!result.success) {
+      renderRegistrySpeedResults(results);
       appendLog('error', 'system', result.message || '切换镜像源失败');
       return;
     }
+    renderRegistrySpeedResults(results, fastest.url);
     await loadRegistries();
     appendLog('success', 'system', `已自动切换到最快镜像源: ${fastest.name} (${fastest.ms}ms)`);
   } catch (err) {
+    if (speedResults) {
+      speedResults.innerHTML = `<div class="ping-error">自动选择失败: ${escapeHtml(err.message)}</div>`;
+    }
     appendLog('error', 'system', `自动选择镜像源失败: ${err.message}`);
   } finally {
     if (btnAuto) { btnAuto.disabled = false; btnAuto.textContent = '⚡ 自动选最快'; }
