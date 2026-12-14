@@ -13,7 +13,7 @@
 - 启动时预览同一镜像源最近 24 小时内的版本号，同时重新检测。标有「上次检测」的卡片仅供查看，统计、报告和批量操作只使用实时结果。
 - 安装和更新期间锁定镜像源。批量操作逐项执行，结束后并发复查版本，日志列出成功数、失败数和失败原因。
 - 一键安装、更新、卸载（npm 全局包）
-- 支持多种 AI 编程助手：Kimi、Claude、Cline、Cursor、Codex、OpenCode、CodeBuddy、Qwen、Antigravity、AtomCode、Qoder、Grok、Command Code、MiMo Code、CNB CLI、Muse CLI 等
+- 支持多种 AI 编程助手：Kimi、Claude、Cline、Cursor、Codex、OpenCode、CodeBuddy、Qwen、Antigravity、AtomCode、Qoder、Grok、Command Code、MiMo Code、CNB CLI、Muse CLI、豆包 CLI 等
 - 自定义 npm 工具与自定义镜像源
 - npm 更新先从所选 HTTPS registry 解析版本，再安装精确版本；官方安装脚本先下载到临时文件并检查 HTTPS/响应完整性后执行；主进程网络请求通过 Electron `net.fetch` 自动兼容系统代理与 PAC
 - 卡片按状态排序（可更新置顶）+ 检测统计摘要与筛选、单卡刷新、失败原因悬浮提示、执行中进度反馈、changelog 快捷链接
