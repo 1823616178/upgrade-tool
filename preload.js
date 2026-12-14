@@ -16,10 +16,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   checkVersion: (toolId) => ipcRenderer.invoke('check-version', toolId),
 
   // 更新单个工具
-  updateTool: (toolId) => ipcRenderer.invoke('update-tool', toolId),
+  updateTool: (toolId, moreInBatch = false) => ipcRenderer.invoke('update-tool', toolId, moreInBatch),
 
   // 安装单个工具（首次安装）
-  installTool: (toolId) => ipcRenderer.invoke('install-tool', toolId),
+  installTool: (toolId, moreInBatch = false) => ipcRenderer.invoke('install-tool', toolId, moreInBatch),
 
   // 卸载单个工具
   uninstallTool: (toolId) => ipcRenderer.invoke('uninstall-tool', toolId),

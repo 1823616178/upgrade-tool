@@ -13,6 +13,7 @@ const updatingTools = new Map();
 let isBatchRunning = false;
 /** 切换到「自定义源」前，记住当前选中的镜像源，取消时可恢复 */
 let previousRegistryUrl = '';
+let isSavingRegistry = false;
 /** stats 栏当前过滤状态（null=无过滤，字符串=展示对应类别） */
 let statsFilter = null;
 
@@ -88,6 +89,198 @@ const btnRegistrySave = document.getElementById('btn-registry-save');
 const inputRegistryUrl = document.getElementById('input-registry-url');
 const registryFormError = document.getElementById('registry-form-error');
 
+// 全局原生 3D 百剑成阵 Loading 遮罩
+const globalLoadingOverlay = document.getElementById('global-loading-overlay');
+const swordLoadingCanvas = document.getElementById('sword-loading-canvas');
+const swordLoadingPhase = document.getElementById('sword-loading-phase');
+const swordLoadingTitle = document.getElementById('sword-loading-title');
+const swordLoadingDetail = document.getElementById('sword-loading-detail');
+const swordLoadingProgressWrap = document.getElementById('sword-loading-progress-wrap');
+const swordLoadingProgressBar = document.getElementById('sword-loading-progress-bar');
+const swordLoadingProgressText = document.getElementById('sword-loading-progress-text');
+const btnSwordLoadingMinimize = document.getElementById('btn-sword-loading-minimize');
+
+let swordArrayEngine = null;
+let loadingTokenSeq = 0;
+const activeLoadingTokens = new Set();
+let loadingStartedAt = 0;
+let loadingMinDisplayMs = 1900;
+let loadingHideTimer = null;
+let loadingDissolveFallbackTimer = null;
+let isLoadingMinimized = false;
+let activeCheckLoadingToken = null;
+let checkCompletedIds = new Set();
+
+function updateSwordPhaseLabel(phaseInfo) {
+  if (!swordLoadingPhase || !phaseInfo) return;
+  if (phaseInfo.stage === 'dissolve') {
+    swordLoadingPhase.textContent = '剑阵归隐 · 加载完成';
+  } else if (phaseInfo.stage === 'formation') {
+    swordLoadingPhase.textContent = '百剑归宗 · 剑阵已成';
+  } else {
+    swordLoadingPhase.textContent = `百剑破空 · 飞剑集结 (${phaseInfo.lockedCount} / ${phaseInfo.totalCount})`;
+  }
+}
+
+function ensureSwordArrayEngine() {
+  if (swordArrayEngine) return swordArrayEngine;
+  if (!swordLoadingCanvas || !window.SwordArrayLoading || typeof window.SwordArrayLoading.createSwordArrayEngine !== 'function') {
+    return null;
+  }
+  swordArrayEngine = window.SwordArrayLoading.createSwordArrayEngine(swordLoadingCanvas, {
+    onPhaseChange: updateSwordPhaseLabel
+  });
+  return swordArrayEngine;
+}
+
+function isGlobalLoadingVisible() {
+  return !!(globalLoadingOverlay && globalLoadingOverlay.classList.contains('is-visible'));
+}
+
+function applyGlobalLoadingContent({ title, detail, completed, total, allowMinimize } = {}) {
+  if (title !== undefined && swordLoadingTitle) {
+    swordLoadingTitle.textContent = title;
+  }
+  if (detail !== undefined && swordLoadingDetail) {
+    swordLoadingDetail.textContent = detail;
+  }
+  if (swordLoadingProgressWrap && total !== undefined) {
+    const safeTotal = Math.max(0, Number(total) || 0);
+    if (safeTotal > 0) {
+      const safeCompleted = Math.min(safeTotal, Math.max(0, Number(completed) || 0));
+      const pct = Math.round((safeCompleted / safeTotal) * 100);
+      swordLoadingProgressWrap.style.display = 'flex';
+      if (swordLoadingProgressBar) swordLoadingProgressBar.style.width = `${pct}%`;
+      if (swordLoadingProgressText) swordLoadingProgressText.textContent = `${safeCompleted} / ${safeTotal}`;
+    } else {
+      swordLoadingProgressWrap.style.display = 'none';
+    }
+  }
+  if (btnSwordLoadingMinimize && allowMinimize !== undefined) {
+    btnSwordLoadingMinimize.style.display = allowMinimize ? 'inline-flex' : 'none';
+  }
+}
+
+function clearLoadingTimers() {
+  if (loadingHideTimer !== null) {
+    clearTimeout(loadingHideTimer);
+    loadingHideTimer = null;
+  }
+  if (loadingDissolveFallbackTimer !== null) {
+    clearTimeout(loadingDissolveFallbackTimer);
+    loadingDissolveFallbackTimer = null;
+  }
+}
+
+function finalizeGlobalLoadingHidden() {
+  clearLoadingTimers();
+  if (swordArrayEngine) swordArrayEngine.stop();
+  if (globalLoadingOverlay) {
+    globalLoadingOverlay.classList.remove('is-visible', 'is-dissolving');
+    globalLoadingOverlay.setAttribute('aria-hidden', 'true');
+  }
+  loadingStartedAt = 0;
+}
+
+function beginGlobalLoadingDissolve(immediate = false) {
+  clearLoadingTimers();
+  if (!globalLoadingOverlay || !isGlobalLoadingVisible()) {
+    if (swordArrayEngine) swordArrayEngine.stop();
+    loadingStartedAt = 0;
+    return;
+  }
+  if (immediate || !swordArrayEngine) {
+    finalizeGlobalLoadingHidden();
+    return;
+  }
+  globalLoadingOverlay.classList.add('is-dissolving');
+  if (swordLoadingPhase) swordLoadingPhase.textContent = '剑阵归隐 · 加载完成';
+  swordArrayEngine.dissolve(() => {
+    if (activeLoadingTokens.size === 0) finalizeGlobalLoadingHidden();
+  });
+  // 安全兜底：窗口最小化时 rAF 会被挂起，确保遮罩仍能稳定退出
+  loadingDissolveFallbackTimer = setTimeout(() => {
+    if (activeLoadingTokens.size === 0) finalizeGlobalLoadingHidden();
+  }, 560);
+}
+
+function showGlobalLoading(options = {}) {
+  const token = ++loadingTokenSeq;
+  const wasEmpty = activeLoadingTokens.size === 0;
+  activeLoadingTokens.add(token);
+
+  if (wasEmpty) {
+    isLoadingMinimized = false;
+  }
+  if (typeof options.minDisplayMs === 'number') {
+    loadingMinDisplayMs = Math.max(0, options.minDisplayMs);
+  } else if (wasEmpty) {
+    loadingMinDisplayMs = 1900;
+  }
+
+  applyGlobalLoadingContent(options);
+
+  if (!isLoadingMinimized && globalLoadingOverlay) {
+    clearLoadingTimers();
+    const alreadyVisible = isGlobalLoadingVisible() && !globalLoadingOverlay.classList.contains('is-dissolving');
+    globalLoadingOverlay.classList.remove('is-dissolving');
+    globalLoadingOverlay.classList.add('is-visible');
+    globalLoadingOverlay.setAttribute('aria-hidden', 'false');
+    if (!alreadyVisible) {
+      loadingStartedAt = Date.now();
+      if (swordLoadingPhase) swordLoadingPhase.textContent = '百剑破空 · 飞剑集结 (0 / 100)';
+    }
+    const engine = ensureSwordArrayEngine();
+    if (engine) engine.start();
+  }
+
+  return token;
+}
+
+function updateGlobalLoading(token, options = {}) {
+  if (!token || !activeLoadingTokens.has(token)) return;
+  applyGlobalLoadingContent(options);
+  if (options.pulse && swordArrayEngine && isGlobalLoadingVisible()) {
+    swordArrayEngine.pulse();
+  }
+}
+
+function hideGlobalLoading(token, { immediate = false } = {}) {
+  if (token) activeLoadingTokens.delete(token);
+  if (activeLoadingTokens.size > 0) return;
+
+  isLoadingMinimized = false;
+  if (!isGlobalLoadingVisible()) {
+    clearLoadingTimers();
+    loadingStartedAt = 0;
+    return;
+  }
+
+  const engine = swordArrayEngine;
+  const elapsed = loadingStartedAt > 0 ? (Date.now() - loadingStartedAt) : loadingMinDisplayMs;
+  const remaining = (!immediate && engine && loadingMinDisplayMs > 0)
+    ? Math.max(0, loadingMinDisplayMs - elapsed)
+    : 0;
+
+  if (remaining > 0) {
+    applyGlobalLoadingContent({ detail: '加载已完成，点击任意处可立即进入' });
+    clearLoadingTimers();
+    loadingHideTimer = setTimeout(() => {
+      if (activeLoadingTokens.size === 0) beginGlobalLoadingDissolve(false);
+    }, remaining);
+    return;
+  }
+
+  beginGlobalLoadingDissolve(immediate);
+}
+
+function minimizeGlobalLoading() {
+  if (activeLoadingTokens.size > 0) {
+    isLoadingMinimized = true;
+  }
+  beginGlobalLoadingDissolve(true);
+}
+
 // ===== 初始化 =====
 async function init() {
   bindEvents();
@@ -95,17 +288,9 @@ async function init() {
   applyPlatformUI();
   initLogResizer();
 
-  // 环境检测独立执行，不阻塞首屏和版本检测
   checkEnvironment();
-
-  // 并行执行：镜像源加载、骨架屏渲染（基于真实工具列表，含自定义工具）
-  await Promise.all([
-    loadRegistries(),
-    renderSkeletonFromTools()
-  ]);
-
-  // 加载完成后立即启动流式检测
-  await checkVersions();
+  const hasPreview = await renderSkeletonFromTools();
+  await checkVersions({ background: hasPreview });
 }
 
 /** 根据运行平台调整 UI（隐藏 Windows 专属功能，macOS/Linux 用「终端」代替 PowerShell） */
@@ -215,18 +400,45 @@ function initLogResizer() {
   window.addEventListener('resize', () => requestAnimationFrame(clampLogPanelHeight));
 }
 
+// 缓存仅供骨架屏显示，不参与统计、报告或安装决策。
+const VERSION_CACHE_KEY = 'ai-tool-updater:version-preview:v1';
+const PREVIEW_TTL = 24 * 60 * 60 * 1000;
+
+function saveVersionPreview() {
+  try {
+    const entries = toolsData.filter(t => t.preview).map(t => [t.id, t.preview]);
+    localStorage.setItem(VERSION_CACHE_KEY, JSON.stringify(entries));
+  } catch { /* 存储空间不可用时仍可正常检测 */ }
+}
+
+function readVersionPreview() {
+  try {
+    const entries = JSON.parse(localStorage.getItem(VERSION_CACHE_KEY) || '[]');
+    const now = Date.now();
+    return new Map(entries.filter(([id, item]) =>
+      toolMetaMap.has(id) && previousRegistryUrl && item?.registry === previousRegistryUrl &&
+      Number.isFinite(item.checkedAt) && item.checkedAt <= now && now - item.checkedAt < PREVIEW_TTL &&
+      (typeof item.current === 'string' || typeof item.latest === 'string')));
+  } catch {
+    return new Map();
+  }
+}
+
 async function renderSkeletonFromTools() {
   try {
-    const tools = await window.electronAPI.getTools();
+    const [tools] = await Promise.all([window.electronAPI.getTools(), loadRegistries()]);
     toolMetaMap.clear();
     for (const t of tools) {
       if (t && t.id) toolMetaMap.set(t.id, t);
     }
-    renderSkeleton(tools);
+    const previews = readVersionPreview();
+    renderSkeleton(tools, previews);
     updateLogToolFilter();
+    return previews.size > 0;
   } catch (err) {
     appendLog('error', 'system', `加载工具列表失败: ${err.message}`);
     renderSkeleton([]);
+    return false;
   }
 }
 
@@ -336,9 +548,29 @@ function bindEvents() {
     }, 150);
   });
 
-  // Esc 关闭任意打开的模态框（确认弹框有独立键盘拦截，优先忽略）
+  // 全局 3D Loading 遮罩交互（后台运行 / 完成后点击立即跳过收阵等待）
+  if (btnSwordLoadingMinimize) {
+    btnSwordLoadingMinimize.addEventListener('click', (e) => {
+      e.stopPropagation();
+      minimizeGlobalLoading();
+    });
+  }
+  if (globalLoadingOverlay) {
+    globalLoadingOverlay.addEventListener('click', () => {
+      if (activeLoadingTokens.size === 0 && isGlobalLoadingVisible()) {
+        beginGlobalLoadingDissolve(false);
+      }
+    });
+  }
+
+  // Esc 关闭任意打开的模态框或收起全局 Loading 遮罩（确认弹框有独立键盘拦截，优先忽略）
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    if (isGlobalLoadingVisible()) {
+      if (activeLoadingTokens.size === 0) beginGlobalLoadingDissolve(false);
+      else if (btnSwordLoadingMinimize && btnSwordLoadingMinimize.style.display !== 'none') minimizeGlobalLoading();
+      return;
+    }
     const confirmOverlay = document.getElementById('confirm-overlay');
     if (confirmOverlay && confirmOverlay.style.display === 'flex') return;
     if (modalOverlay.style.display === 'flex') closeModal();
@@ -353,18 +585,18 @@ function bindEvents() {
  */
 function mergeToolResult(result) {
   if (!result || !result.id) return false;
-  toolMetaMap.set(result.id, result);
   const idx = toolsData.findIndex(t => t.id === result.id);
   if (idx !== -1) {
     const existingSeq = Number(toolsData[idx].seq) || 0;
     const incomingSeq = Number(result.seq) || 0;
-    if (incomingSeq > 0 && existingSeq > incomingSeq) {
+    if (existingSeq > incomingSeq) {
       return false;
     }
     toolsData[idx] = result;
   } else {
     toolsData.push(result);
   }
+  toolMetaMap.set(result.id, result);
   return true;
 }
 
@@ -384,13 +616,15 @@ function bindLogListener() {
   });
   if (window.electronAPI.onBackgroundResults) {
     window.electronAPI.onBackgroundResults((payload) => {
-      if (!payload || !Array.isArray(payload.results) || isChecking) return;
+      if (!payload || !Array.isArray(payload.results) || isChecking || isBatchRunning) return;
       if (Number.isSafeInteger(payload.runId)) {
-        latestCheckRunId = Math.max(latestCheckRunId, payload.runId);
+        if (payload.runId < latestCheckRunId) return;
+        latestCheckRunId = payload.runId;
       }
       for (const item of payload.results) {
         mergeToolResult(item);
       }
+      saveVersionPreview();
       renderTools();
     });
   }
@@ -481,6 +715,25 @@ async function loadRegistries() {
   }
 }
 
+function hasActiveWork() {
+  return isChecking || isBatchRunning || updatingTools.size > 0 || isSavingRegistry;
+}
+
+async function switchRegistry(url) {
+  // 自动测速可能在批量任务开始前发起，实际切换前再检查一次。
+  if (hasActiveWork()) return { success: false, message: '请等当前任务完成后再切换镜像源' };
+  isSavingRegistry = true;
+  syncToolbarButtons();
+  try {
+    const result = await window.electronAPI.setRegistry(url);
+    if (result.success) previousRegistryUrl = result.registry || url;
+    return result;
+  } finally {
+    isSavingRegistry = false;
+    syncToolbarButtons();
+  }
+}
+
 async function onRegistryChange() {
   const url = selectRegistry.value;
   if (url === '__custom__') {
@@ -488,13 +741,12 @@ async function onRegistryChange() {
     return;
   }
   try {
-    const result = await window.electronAPI.setRegistry(url);
+    const result = await switchRegistry(url);
     if (!result.success) {
       appendLog('error', 'system', result.message || '镜像源切换失败');
       await loadRegistries();
       return;
     }
-    previousRegistryUrl = result.registry || url;
     appendLog('info', 'system', `镜像源已切换为: ${previousRegistryUrl}`);
   } catch (err) {
     appendLog('error', 'system', `镜像源切换失败: ${err.message}`);
@@ -533,14 +785,13 @@ async function saveCustomRegistry() {
     return;
   }
   try {
-    const result = await window.electronAPI.setRegistry(url);
+    const result = await switchRegistry(url);
     if (!result.success) {
       showFormError(registryFormError, result.message || '镜像源切换失败');
       return;
     }
     clearFormError(registryFormError);
     registryOverlay.style.display = 'none';
-    previousRegistryUrl = result.registry || url;
     await loadRegistries();
     appendLog('success', 'system', `已使用自定义镜像源: ${previousRegistryUrl}`);
   } catch (err) {
@@ -639,9 +890,10 @@ function buildToolTitleHtml(tool) {
   return `<span class="tool-icon" aria-hidden="true">${icon}</span>${escapeHtml(tool.name)} ${customBadge}`;
 }
 
-function renderSkeleton(tools) {
+function renderSkeleton(tools, previews = new Map()) {
   toolsGrid.innerHTML = '';
   for (const tool of tools) {
+    const preview = previews.get(tool.id);
     const card = document.createElement('div');
     card.className = 'tool-card animate-in';
     card.dataset.id = tool.id;
@@ -650,17 +902,17 @@ function renderSkeleton(tools) {
       <div class="tool-card-body">
         <div class="tool-header">
           <h3 class="tool-name">${buildToolTitleHtml(tool)}</h3>
-          <span class="tool-status status-not-installed">等待检测</span>
+          <span class="tool-status status-not-installed">${preview ? '上次检测' : '等待检测'}</span>
         </div>
         <div class="version-info">
           <div class="version-item">
             <span class="version-label">当前</span>
-            <span class="version-value">-</span>
+            <span class="version-value">${escapeHtml(preview?.current || '-')}</span>
           </div>
           <span class="version-arrow">→</span>
           <div class="version-item">
             <span class="version-label">最新</span>
-            <span class="version-value">-</span>
+            <span class="version-value">${escapeHtml(preview?.latest || '-')}</span>
           </div>
         </div>
       </div>
@@ -683,6 +935,9 @@ function classifyTool(tool) {
   if (tool.error && !tool.installed) {
     // 命令存在于 PATH 但本地版本执行失败（超时/异常）：单卡允许手动重试更新，但不计入「未安装」以免被「一键安装全部」误重装
     return { rank: 1, statusClass: 'status-error', statusText: '检测失败', canUpdate: true, canInstall: false, stat: 'error', cardClass: 'card-error' };
+  }
+  if (tool.unknownVersion) {
+    return { rank: 2, statusClass: 'status-error', statusText: '版本无法识别', canUpdate: true, canInstall: false, stat: 'error', cardClass: 'card-error' };
   }
   if (tool.needsUpdate) {
     return { rank: 0, statusClass: 'status-update', statusText: '可更新', canUpdate: true, canInstall: false, stat: 'update', cardClass: 'card-update' };
@@ -754,7 +1009,9 @@ function getToolStates() {
 /** 统一同步顶部工具栏按钮禁用状态，避免局部刷新误启用按钮 */
 function syncToolbarButtons(counts) {
   const { updateCount, installCount } = counts || getToolStates();
-  const anyBusy = isChecking || isBatchRunning || updatingTools.size > 0;
+  const anyBusy = hasActiveWork();
+  selectRegistry.disabled = anyBusy;
+  btnAddTool.disabled = anyBusy;
   if (btnCheck) btnCheck.disabled = anyBusy;
   if (btnUpdateAll) btnUpdateAll.disabled = anyBusy || updateCount === 0;
   if (btnInstallAll) btnInstallAll.disabled = anyBusy || installCount === 0;
@@ -856,35 +1113,70 @@ function updateStatsBar(stats) {
 }
 
 // ===== 检测版本 =====
-async function checkVersions() {
-  if (isChecking) return;
+async function checkVersions({ background = false } = {}) {
+  if (hasActiveWork()) return;
   isChecking = true;
   statsFilter = null;
   syncToolbarButtons();
   btnCheck.innerHTML = '<span class="icon">⏳</span> 检测中...';
   appendLog('info', 'system', '开始检测所有工具版本...');
 
+  const totalTools = toolMetaMap.size || toolsData.length;
+  checkCompletedIds = new Set();
+  const loadToken = background ? null : showGlobalLoading({
+    title: '正在检测所有工具版本...',
+    detail: '正在扫描本地环境与远端版本',
+    completed: 0,
+    total: totalTools,
+    allowMinimize: true
+  });
+  activeCheckLoadingToken = loadToken;
+
   try {
     const response = await window.electronAPI.checkVersions();
     if (!response || response.runId !== latestCheckRunId) return;
-    for (const item of response.results || []) {
+    const results = response.results || [];
+    for (const item of results) {
       mergeToolResult(item);
+      if (item && item.id) checkCompletedIds.add(item.id);
     }
-    isChecking = false;
-    renderTools();
+    const finalTotal = Math.max(totalTools, checkCompletedIds.size, results.length);
+    saveVersionPreview();
+    updateGlobalLoading(loadToken, {
+      title: '版本检测完成',
+      detail: `已完成全部 ${finalTotal} 项工具版本扫描`,
+      completed: finalTotal,
+      total: finalTotal,
+      pulse: true
+    });
     appendLog('success', 'system', '版本检测完成');
   } catch (err) {
     appendLog('error', 'system', `检测失败: ${err.message}`);
   } finally {
     isChecking = false;
+    if (activeCheckLoadingToken === loadToken) activeCheckLoadingToken = null;
+    if (loadToken) hideGlobalLoading(loadToken);
     btnCheck.innerHTML = '<span class="icon">🔍</span> 检测版本';
-    syncToolbarButtons();
+    // 中途失败时也要解锁已收到结果的卡片，未收到实时结果时保留只读预览。
+    if (toolsData.length) renderTools();
+    else syncToolbarButtons();
   }
 }
 
 function onSingleToolChecked(result) {
   if (!mergeToolResult(result)) return;
   updateSingleCard(result);
+  if (isChecking && activeCheckLoadingToken && result && result.id) {
+    checkCompletedIds.add(result.id);
+    const total = Math.max(toolMetaMap.size, toolsData.length, checkCompletedIds.size);
+    const name = result.name || getToolName(result.id);
+    updateGlobalLoading(activeCheckLoadingToken, {
+      detail: `已完成检测: ${name}`,
+      completed: checkCompletedIds.size,
+      total,
+      pulse: true
+    });
+  }
 }
 
 // ===== 工具级执行锁辅助 =====
@@ -934,7 +1226,7 @@ async function refreshSingleCard(toolId) {
 
 // ===== 更新单个工具 =====
 async function updateTool(toolId) {
-  if (updatingTools.has(toolId) || isBatchRunning || isChecking) return;
+  if (updatingTools.has(toolId) || isBatchRunning || isChecking || isSavingRegistry) return;
   setToolBusy(toolId, 'update');
 
   try {
@@ -950,7 +1242,7 @@ async function updateTool(toolId) {
 
 // ===== 安装单个工具 =====
 async function installTool(toolId) {
-  if (updatingTools.has(toolId) || isBatchRunning || isChecking) return;
+  if (updatingTools.has(toolId) || isBatchRunning || isChecking || isSavingRegistry) return;
   setToolBusy(toolId, 'install');
 
   try {
@@ -1060,6 +1352,7 @@ async function uninstallTool(toolId) {
 
 // ===== 移除自定义工具 =====
 async function removeCustomTool(toolId) {
+  if (updatingTools.has(toolId) || isBatchRunning || isChecking) return;
   const name = getToolName(toolId);
   const confirmed = await showConfirmModal(
     '移除自定义工具',
@@ -1073,6 +1366,7 @@ async function removeCustomTool(toolId) {
     appendLog('info', 'system', `自定义工具 "${name}" 已移除`);
     toolMetaMap.delete(toolId);
     toolsData = toolsData.filter(t => t.id !== toolId);
+    saveVersionPreview();
     renderTools();
   } catch (err) {
     appendLog('error', 'system', `移除失败: ${err.message}`);
@@ -1097,7 +1391,7 @@ async function installAll() {
 }
 
 async function runBatch(ids, button, action, { verb, actionType, idleHtml }) {
-  if (ids.length === 0 || isBatchRunning || updatingTools.size > 0) return;
+  if (ids.length === 0 || hasActiveWork()) return;
 
   isBatchRunning = true;
   syncToolbarButtons();
@@ -1107,23 +1401,55 @@ async function runBatch(ids, button, action, { verb, actionType, idleHtml }) {
   });
   appendLog('start', 'system', `开始一键${verb} ${ids.length} 个工具...`);
 
+  const batchToken = showGlobalLoading({
+    title: `正在一键${verb}工具 (0 / ${ids.length})...`,
+    detail: '可随时点击下方按钮切至后台查看实时日志',
+    completed: 0,
+    total: ids.length,
+    allowMinimize: true
+  });
+
+  const failures = [];
   try {
     for (let i = 0; i < ids.length; i++) {
       const toolId = ids[i];
+      const toolName = getToolName(toolId);
       button.innerHTML = `<span class="icon">⏳</span> ${verb}中 (${i + 1}/${ids.length})`;
+      updateGlobalLoading(batchToken, {
+        title: `正在一键${verb}工具 (${i + 1} / ${ids.length})...`,
+        detail: `正在${verb}: ${toolName}`,
+        completed: i,
+        total: ids.length
+      });
       setToolBusy(toolId, actionType);
       try {
-        await action(toolId);
+        const result = await action(toolId, i + 1 < ids.length);
+        if (!result?.success) {
+          failures.push(`${toolName}（${result?.message || '未返回成功状态'}）`);
+        }
       } catch (err) {
+        failures.push(`${toolName}（${err.message}）`);
         appendLog('error', toolId, `${verb}异常: ${err.message}`);
       } finally {
         clearToolBusy(toolId);
       }
-      await refreshSingleTool(toolId, { rerender: false });
+      const card = toolsGrid.querySelector(`.tool-card[data-id="${CSS.escape(toolId)}"]`);
+      const status = card?.querySelector('.tool-status');
+      if (status) status.textContent = '等待复查';
     }
-    appendLog('success', 'system', `全部${verb}任务执行完毕`);
+    // 安装串行执行，PATH 刷新后再复查，复查并发由主进程共享限流器控制。
+    const summary = `${verb}结果：成功 ${ids.length - failures.length} 个，失败 ${failures.length} 个`;
+    updateGlobalLoading(batchToken, {
+      title: summary, detail: '正在复查工具版本和环境…', completed: ids.length, total: ids.length
+    });
+    button.textContent = '正在复查版本…';
+    await Promise.all([checkEnvironment(), ...ids.map(id => refreshSingleTool(id, { rerender: false }))]);
+    saveVersionPreview();
+    appendLog(failures.length ? 'error' : 'success', 'system',
+      failures.length ? `${summary}。失败项：${failures.join('、')}` : summary);
   } finally {
     isBatchRunning = false;
+    hideGlobalLoading(batchToken);
     button.innerHTML = idleHtml;
     renderTools();
   }
@@ -1135,6 +1461,7 @@ async function refreshSingleTool(toolId, { rerender = true } = {}) {
     const updated = await window.electronAPI.checkVersion(toolId);
     if (!updated || !updated.id) return;
     if (!mergeToolResult(updated)) return;
+    if (!isBatchRunning) saveVersionPreview();
     updateSingleCard(toolsData.find(t => t.id === toolId) || updated);
     if (rerender) renderTools();
   } catch (err) {
@@ -1557,7 +1884,7 @@ async function autoSelectFastestRegistry() {
       appendLog('error', 'system', '所有镜像源测速失败，无法自动选择');
       return;
     }
-    const result = await window.electronAPI.setRegistry(fastest.url);
+    const result = await switchRegistry(fastest.url);
     if (!result.success) {
       renderRegistrySpeedResults(results);
       appendLog('error', 'system', result.message || '切换镜像源失败');

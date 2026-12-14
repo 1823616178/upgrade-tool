@@ -269,6 +269,31 @@
         </div>
     </div>
 
+    <!-- 全局 3D 百剑成阵 Loading 遮罩 -->
+    <div id="global-loading-overlay" class="sword-loading-overlay" role="status" aria-live="polite" aria-hidden="true">
+        <canvas id="sword-loading-canvas" class="sword-loading-canvas"></canvas>
+        <div class="sword-loading-hud">
+            <div class="sword-loading-badge">
+                <span class="sword-loading-dot"></span>
+                <span id="sword-loading-phase">百剑破空 · 剑阵凝聚中</span>
+            </div>
+            <div id="sword-loading-title" class="sword-loading-title">正在检测工具版本...</div>
+            <div id="sword-loading-detail" class="sword-loading-detail">百剑自远空疾驰结阵，请稍候</div>
+            <div id="sword-loading-progress-wrap" class="sword-loading-progress-wrap" style="display: none;">
+                <div class="sword-loading-progress-track">
+                    <div id="sword-loading-progress-bar" class="sword-loading-progress-bar"></div>
+                </div>
+                <span id="sword-loading-progress-text" class="sword-loading-progress-text">0 / 0</span>
+            </div>
+            <div class="sword-loading-actions">
+                <button id="btn-sword-loading-minimize" type="button" class="btn btn-ghost btn-sm sword-loading-minimize" style="display: none;">
+                    后台运行 · 查看实时日志
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script src="lib/sword-array-loading.js"></script>
     <script src="script.js"></script>
 </body>
 

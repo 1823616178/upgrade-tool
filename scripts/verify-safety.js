@@ -308,6 +308,139 @@ checkAsync('one failed tool check does not reject its batch and assigns monotoni
   void latestToolSeq;
 });
 
+checkAsync('a delayed or failing check keeps its original request order', async () => {
+  let rejectOld;
+  const pending = new Promise((resolve, reject) => { rejectOld = reject; });
+  const safeCheck = new Function('checkTool',
+    `let latestToolSeq = 0;\n${extractMainFunction('checkToolSafely')}\nreturn checkToolSafely;`
+  )(tool => tool.slow ? pending : tool);
+  const old = safeCheck({ id: 'demo', slow: true });
+  const fresh = await safeCheck({ id: 'demo' });
+  rejectOld(new Error('late failure'));
+  assert((await old).seq < fresh.seq);
+  assert.strictEqual((await safeCheck({ id: 'demo' }, { seq: 17 })).seq, 17);
+});
+
+checkAsync('unparseable versions stay distinct from equal and newer versions', async () => {
+  const checkTool = new Function('checkLocalVersion', 'checkLatestVersion', 'semver',
+    `const { compareSemver, extractVersionNumber } = semver;
+     ${extractMainFunction('checkTool')}
+     return checkTool;`
+  )(t => ({ installed: true, version: t.local }), t => ({ latest: t.remote }), require('../lib/semver'));
+  for (const [local, remote] of [['custom-build', '1.0.0'], ['', '1.0.0'], ['1.0.0', 'unstable']]) {
+    const item = await checkTool({ local, remote }, { silent: true });
+    assert(item.unknownVersion && !item.needsUpdate && !item.isAhead && item.error);
+  }
+  const item = await checkTool({ local: 'cli 1.0.0', remote: '1.0.1' }, { silent: true });
+  assert(item.needsUpdate && !item.unknownVersion);
+  assert.strictEqual(item.preview.current, '1.0.0');
+  const equal = await checkTool({ local: 'cli 1.0.0', remote: '1.0.0' }, { silent: true });
+  assert(!equal.unknownVersion && !equal.needsUpdate && !equal.error);
+});
+
+checkAsync('failed settings changes do not leak into the next queued write', async () => {
+  let disk, staged, attempts = 0;
+  const { save, read } = new Function('fs', 'path', 'renameWithRetry', 'console', `
+    let _settingsCache = { minimizeToTray: true }, _settingsWriteChain = Promise.resolve();
+    const getSettingsPath = () => 'mock.json';
+    ${extractMainFunction('loadSettings')}
+    ${extractMainFunction('saveSettings')}
+    return { save: saveSettings, read: loadSettings };
+  `)({ promises: {
+    mkdir: async () => {}, unlink: async () => {},
+    writeFile: async (file, data) => { staged = JSON.parse(data); }
+  } }, path, async () => {
+    if (++attempts === 1) throw new Error('disk busy');
+    disk = staged;
+  }, { error() {} });
+  const pending = [save({ registry: 'https://a.example/' }), save({ openAtLogin: true }), save({ startMinimized: true })];
+  assert.deepStrictEqual(read(), { minimizeToTray: true });
+  const results = await Promise.allSettled(pending);
+  assert.deepStrictEqual(results.map(r => r.status), ['rejected', 'fulfilled', 'fulfilled']);
+  assert.deepStrictEqual(disk, { minimizeToTray: true, openAtLogin: true, startMinimized: true });
+  assert.deepStrictEqual(read(), disk);
+});
+
+checkAsync('npm fallback and install pin the registry, batch defers only intermediate npm PATH refreshes', async () => {
+  const calls = [];
+  let refreshes = 0;
+  const install = new Function('os', 'semver', 'calls', 'refreshProcessPath', `
+    const { parseSemver, extractVersionLine } = semver;
+    let currentRegistry = 'https://a.example/';
+    const getAllTools = () => [{ id: 'demo', pkg: 'demo' }, { id: 'native', installScript: { unixUrl: 'mock' } }];
+    const activeToolOps = new Set(), REGISTRY_HTTP_TIMEOUT = 6000;
+    const sendLog = () => {};
+    const fetchWithTimeout = async url => {
+      calls.push(url);
+      currentRegistry = 'https://b.example/';
+      return { ok: false, status: 405 };
+    };
+    const execCommand = async (cmd, args) => { calls.push(args); return '1.2.3'; };
+    const runStreamingCommand = async (tool, cmd, args, env) => {
+      calls.push(args, env.NPM_CONFIG_REGISTRY);
+      return { success: true };
+    };
+    const runDownloadedScript = async () => ({ success: true });
+    ${extractMainFunction('fetchLatestFromRegistry')}
+    ${extractMainFunction('resolveNpmLatestVersion')}
+    ${extractMainFunction('doInstallOrUpdate')}
+    return doInstallOrUpdate;
+  `)({ platform: () => 'linux' }, require('../lib/semver'), calls, async () => { refreshes++; });
+  await install('demo', '安装', true);
+  assert.deepStrictEqual(calls, [
+    'https://a.example/demo/latest', ['view', 'demo', 'version', '--registry=https://a.example/'],
+    ['install', '-g', 'demo@1.2.3', '--registry=https://a.example/'], 'https://a.example/'
+  ]);
+  assert.strictEqual(refreshes, 0);
+  await install('native', '安装', true);
+  assert.strictEqual(refreshes, 1);
+  await install('demo', '安装', false);
+  assert.strictEqual(refreshes, 2);
+});
+
+checkAsync('Muse stream handles backpressure, disk errors, cancellation, size and hash mismatches', async () => {
+  const crypto = require('node:crypto');
+  const { Readable, Writable, Transform } = require('node:stream');
+  const { pipeline } = require('node:stream/promises');
+  const createWriter = new Function('fs', 'crypto', 'Readable', 'Transform', 'pipeline',
+    `${extractMainFunction('writeMuseArtifact')}\nreturn writeMuseArtifact;`
+  );
+  const write = createWriter({ createWriteStream: sink => sink }, crypto, Readable, Transform, pipeline);
+  const bytes = Buffer.alloc(64, 7);
+  const artifact = { size: bytes.length, checksum: crypto.createHash('sha256').update(bytes).digest('hex') };
+  let maxListeners = 0;
+  const run = (spec, fail = false, signal = new AbortController().signal) => {
+    const sink = new Writable({
+      highWaterMark: 1,
+      write(chunk, encoding, done) {
+        maxListeners = Math.max(maxListeners, this.listenerCount('error'));
+        setImmediate(done, fail ? new Error('disk full') : null);
+      }
+    });
+    const body = Readable.toWeb(Readable.from(Array.from(bytes, n => Buffer.from([n]))));
+    return write(body, sink, spec, signal, () => {});
+  };
+  await run(artifact);
+  assert(maxListeners > 0 && maxListeners < 10);
+  await assert.rejects(run(artifact, true), /disk full/);
+  await assert.rejects(run({ ...artifact, size: 63 }), /超出清单/);
+  await assert.rejects(run({ ...artifact, size: 65 }), /文件大小不匹配/);
+  await assert.rejects(run({ ...artifact, checksum: '0'.repeat(64) }), /SHA-256/);
+  await assert.rejects(run(artifact, false, AbortSignal.abort()), { name: 'AbortError' });
+  const realWrite = createWriter(fs, crypto, Readable, Transform, pipeline);
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-download-'));
+  const staging = path.join(temp, 'sample.tmp');
+  try {
+    await realWrite(new Response(bytes).body, staging, artifact, new AbortController().signal, () => {});
+    assert.deepStrictEqual(await fs.promises.readFile(staging), bytes);
+    await assert.rejects(realWrite(new Response(bytes).body, path.join(temp, 'absent', 'sample.tmp'),
+      artifact, new AbortController().signal, () => {}), { code: 'ENOENT' });
+  } finally {
+    fs.rmSync(staging, { force: true });
+    fs.rmdirSync(temp);
+  }
+});
+
 check('POSIX children are detached and process groups are signalled', () => {
   const procUtilsSource = fs.readFileSync(path.join(rootDir, 'lib', 'process-utils.js'), 'utf8');
   assert.match(mainSource, /detached:\s*!isWin/);

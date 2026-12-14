@@ -10,7 +10,8 @@
     "sign:win": "powershell -ExecutionPolicy Bypass -File scripts/sign-and-build.ps1",
     "build:mac": "electron-builder --mac",
     "icons": "node scripts/generate-icons.js",
-    "test": "node --check main.js && node --check preload.js && node --check script.js && node scripts/verify-semver.js && node scripts/verify-safety.js && node scripts/verify-renderer.js"
+    "test:electron": "electron scripts/verify-electron.js",
+    "test": "node --check main.js && node --check preload.js && node --check script.js && node --check lib/sword-array-loading.js && node scripts/verify-semver.js && node scripts/verify-safety.js && node scripts/verify-renderer.js"
   },
   "keywords": [
     "updater",

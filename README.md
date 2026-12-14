@@ -10,6 +10,8 @@
 ## 功能特性
 
 - 自动检测 AI 编程工具本地/远端版本（semver 比较含预发布规则，仅提示真正有更新的工具）
+- 启动时预览同一镜像源最近 24 小时内的版本号，同时重新检测。标有「上次检测」的卡片仅供查看，统计、报告和批量操作只使用实时结果。
+- 安装和更新期间锁定镜像源。批量操作逐项执行，结束后并发复查版本，日志列出成功数、失败数和失败原因。
 - 一键安装、更新、卸载（npm 全局包）
 - 支持多种 AI 编程助手：Kimi、Claude、Cline、Cursor、Codex、OpenCode、CodeBuddy、Qwen、Antigravity、AtomCode、Qoder、Grok、Command Code、MiMo Code、CNB CLI、Muse CLI 等
 - 自定义 npm 工具与自定义镜像源
@@ -77,6 +79,8 @@ npm run build
 构建产物输出到 `dist/` 目录。`build:win` 目标为 Windows x64（NSIS 安装包和 portable）；`build:mac` 目标为 macOS x64 / arm64（dmg 和 zip），macOS 目标需在 macOS 上构建。`npm run build` 只按当前构建主机和 electron-builder 默认目标构建，不会自动同时产出 Windows 与 macOS 包。
 
 运行 `npm test` 可执行 JS 语法检查、语义版本与多行版本提取、HTTPS registry 与输入校验、IPC/自定义配置防护、PATH 内存扫描与并发限流、渲染层交互状态（卸载确认/批量过滤/序号合并/模态框内联报错）、`agyyolo`/`cmdcyolo` Profile 可逆管理及 POSIX 子进程组清理回归测试。
+
+安装开发依赖后，可运行 `npm run test:electron` 验证实际页面和 preload 的交互。该离线测试使用独立的 Electron 会话和模拟的工具操作，覆盖首次启动、批量操作失败提示、缓存预览和实时刷新，不会安装或卸载 CLI。
 
 ### Windows 代码签名
 

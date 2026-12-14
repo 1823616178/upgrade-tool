@@ -4,6 +4,8 @@ const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, Notification, clipboard
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 const { spawn } = require('child_process');
 const os = require('os');
 const { pathToFileURL } = require('url');
@@ -12,8 +14,7 @@ const {
   extractVersionNumber,
   extractVersionLine,
   parseSemver,
-  compareSemver,
-  isRemoteNewer
+  compareSemver
 } = require('./lib/semver');
 const {
   isValidRegistryUrl,
@@ -120,21 +121,21 @@ function loadSettings() {
  * @returns {Promise<void>}
  */
 function saveSettings(settings) {
-  if (_settingsCache === null) loadSettings(); // 确保缓存已初始化
-  const prevCache = { ..._settingsCache };
-  _settingsCache = { ..._settingsCache, ...settings };
-  const snapshot = JSON.stringify(_settingsCache, null, 2);
+  const patch = { ...settings };
   const targetPath = getSettingsPath();
 
   const writePromise = _settingsWriteChain.then(async () => {
+    // 排到本次写入时才合并，失败的变更不会进入下一次写入。
+    const next = { ...loadSettings(), ...patch };
+    const snapshot = JSON.stringify(next, null, 2);
     await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
     const tempPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
     try {
       await fs.promises.writeFile(tempPath, snapshot, 'utf-8');
       await renameWithRetry(tempPath, targetPath);
+      _settingsCache = next;
     } catch (err) {
       await fs.promises.unlink(tempPath).catch(() => {});
-      _settingsCache = prevCache;
       console.error('[settings] 写入失败:', err.message);
       throw err;
     }
@@ -460,16 +461,19 @@ function startBackgroundCheck() {
     // 若前台正在执行批量检测或安装/更新/卸载操作，跳过本次后台轮询，避免互相抢占与读到半成品
     if (activeCheckBatches > 0 || activeToolOps.size > 0) return;
     const snapshotRunId = activeCheckRunId;
+    const registry = currentRegistry;
+    const seq = ++latestToolSeq;
     try {
       await refreshProcessPath();
       if (activeCheckBatches > 0 || activeToolOps.size > 0 || activeCheckRunId !== snapshotRunId) return;
       const tools = getAllTools();
       const rawResults = await Promise.all(tools.map(t => runLimitedCheck(() => (
         activeCheckBatches === 0 && activeToolOps.size === 0 && activeCheckRunId === snapshotRunId
-          ? checkToolSafely(t, { silent: true })
+          ? checkToolSafely(t, { silent: true, registry, seq })
           : null
       ))));
       if (activeCheckBatches > 0 || activeToolOps.size > 0 || activeCheckRunId !== snapshotRunId) return;
+      if (registry !== currentRegistry) return;
       const results = rawResults.filter(Boolean);
       if (results.length === 0) return;
 
@@ -493,7 +497,7 @@ function startBackgroundCheck() {
             const sendHighlight = () => {
               if (!win.isDestroyed()) {
                 // 仅当批次未过期时回放快照，避免点击数小时前的旧通知把过时结果回灌给界面
-                if (activeCheckRunId === snapshotRunId) {
+                if (activeCheckRunId === snapshotRunId && registry === currentRegistry) {
                   win.webContents.send('background-results', { runId: snapshotRunId, results });
                 }
                 win.webContents.send('highlight-tool', firstUpdatableId);
@@ -954,9 +958,9 @@ const REGISTRY_HTTP_TIMEOUT = 6000;
 /**
  * 直接向 npm registry 查询包的最新版本（毫秒级，不占用子进程；走 Electron net.fetch 支持系统代理）
  */
-async function fetchLatestFromRegistry(pkg) {
+async function fetchLatestFromRegistry(pkg, registry) {
   if (!pkg) return { latest: null, error: '缺少包名' };
-  const base = currentRegistry.endsWith('/') ? currentRegistry : `${currentRegistry}/`;
+  const base = registry.endsWith('/') ? registry : `${registry}/`;
   const url = `${base}${pkg}/latest`;
   try {
     const res = await fetchWithTimeout(url, {
@@ -979,11 +983,12 @@ async function fetchLatestFromRegistry(pkg) {
  * 优先走 HTTPS registry 接口；若私有源不支持 /latest 或需要本地 .npmrc 认证，则回退到 npm view
  * （纯网络失败时仅尝试 1 次 npm view 兼顾 .npmrc 独有代理，避免离线场景 2s 退避风暴）
  * @param {string} pkg
+ * @param {string} [registry] 本次查询固定使用的镜像源
  * @returns {Promise<{ latest: string|null, error?: string }>}
  */
-async function resolveNpmLatestVersion(pkg) {
+async function resolveNpmLatestVersion(pkg, registry = currentRegistry) {
   if (!pkg) return { latest: null, error: '缺少包名' };
-  const viaHttp = await fetchLatestFromRegistry(pkg);
+  const viaHttp = await fetchLatestFromRegistry(pkg, registry);
   if (viaHttp.latest && parseSemver(viaHttp.latest)) return viaHttp;
 
   const isWin = os.platform() === 'win32';
@@ -992,7 +997,7 @@ async function resolveNpmLatestVersion(pkg) {
   let lastErr = viaHttp.error;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const output = await execCommand('npm', ['view', pkg, 'version', `--registry=${currentRegistry}`], {
+      const output = await execCommand('npm', ['view', pkg, 'version', `--registry=${registry}`], {
         shell: isWin,
         timeout: 15000
       });
@@ -1014,7 +1019,7 @@ async function resolveNpmLatestVersion(pkg) {
 /**
  * 检测单个工具的最新可用版本（表驱动解析专用源 + 通用 npm 源）
  */
-async function checkLatestVersion(tool) {
+async function checkLatestVersion(tool, registry) {
   const special = await resolveSpecialRemoteVersion(tool, {
     fetchWithTimeout,
     platform: os.platform(),
@@ -1024,7 +1029,7 @@ async function checkLatestVersion(tool) {
   if (special) return special;
 
   if (!tool.pkg) return { latest: null, error: '无远端版本来源' };
-  return resolveNpmLatestVersion(tool.pkg);
+  return resolveNpmLatestVersion(tool.pkg, registry);
 }
 
 /**
@@ -1035,39 +1040,42 @@ async function checkTool(tool, options = {}) {
   log('info', tool.id, `正在检测 ${tool.name} ...`);
   const [local, remote] = await Promise.all([
     checkLocalVersion(tool, options),
-    checkLatestVersion(tool)
+    checkLatestVersion(tool, options.registry)
   ]);
   const localNorm = local.normalizedVersion || extractVersionNumber(local.version);
-  const remoteNorm = extractVersionNumber(remote.latest) || remote.latest;
-  const needsUpdate = !!(
-    local.installed &&
-    localNorm &&
-    remoteNorm &&
-    isRemoteNewer(localNorm, remoteNorm)
-  );
+  const remoteNorm = extractVersionNumber(remote.latest);
+  const comparison = local.installed ? compareSemver(localNorm, remoteNorm) : null;
+  const unknownVersion = !!(local.installed && remote.latest && comparison === null);
   const result = {
     ...tool,
     installed: local.installed,
     currentVersion: local.version,
     latestVersion: remote.latest,
+    // 启动预览只持久化提取后的版本号，不保存原始 CLI 输出或报错。
+    preview: (localNorm || remoteNorm) ? {
+      current: localNorm, latest: remoteNorm, registry: options.registry, checkedAt: Date.now()
+    } : null,
     notFound: local.notFound,
-    error: local.error || remote.error,
-    needsUpdate,
-    isAhead: !!(local.installed && localNorm && remoteNorm && compareSemver(localNorm, remoteNorm) === 1)
+    error: local.error || remote.error || (unknownVersion ? '无法解析版本号，请检查本地与远端版本输出' : undefined),
+    unknownVersion,
+    needsUpdate: comparison === -1,
+    isAhead: comparison === 1
   };
   const remoteDesc = remote.latest
     ? remote.latest
     : (remote.error ? `无远端信息 (${remote.error.slice(0, 30)})` : '检测失败');
-  log('success', tool.id, `${tool.name}: ${local.installed ? local.version : (local.notFound ? '未安装' : '本地检测异常')} -> ${remoteDesc}`);
+  log(result.error ? 'error' : 'success', tool.id, `${tool.name}: ${local.installed ? local.version : (local.notFound ? '未安装' : '本地检测异常')} -> ${remoteDesc}`);
   return result;
 }
 
 const runLimitedCheck = createConcurrencyLimiter(4);
 
 async function checkToolSafely(tool, options = {}) {
+  // 同一轮各工具共享请求序号。按发起顺序合并，慢请求不会覆盖后发的结果。
+  const seq = options.seq ?? ++latestToolSeq;
   try {
     const res = await checkTool(tool, options);
-    return { ...res, seq: ++latestToolSeq };
+    return { ...res, seq };
   } catch (err) {
     return {
       ...tool,
@@ -1078,7 +1086,7 @@ async function checkToolSafely(tool, options = {}) {
       error: err && err.message ? err.message : String(err),
       needsUpdate: false,
       isAhead: false,
-      seq: ++latestToolSeq
+      seq
     };
   }
 }
@@ -1102,6 +1110,35 @@ function assertTrustedHttpsUrl(rawUrl, label) {
     throw new Error(`${label}必须为无凭据的 HTTPS 地址`);
   }
   return parsed;
+}
+
+// 统一处理背压、读写错误和取消。流关闭并通过完整性校验后才能替换正式文件。
+async function writeMuseArtifact(body, stagingPath, artifact, signal, onProgress) {
+  const hash = crypto.createHash('sha256');
+  let downloaded = 0;
+  const verify = new Transform({
+    transform(chunk, encoding, done) {
+      downloaded += chunk.length;
+      if (downloaded > artifact.size) {
+        return done(new Error(`下载体积超出清单声明（期望 ${artifact.size} 字节）`));
+      }
+      try {
+        hash.update(chunk);
+        onProgress(downloaded);
+      } catch (err) {
+        return done(err);
+      }
+      done(null, chunk);
+    }
+  });
+  await pipeline(Readable.fromWeb(body), verify,
+    fs.createWriteStream(stagingPath, { mode: 0o700 }), { signal });
+  if (downloaded !== artifact.size) {
+    throw new Error(`文件大小不匹配：期望 ${artifact.size} 字节，实际 ${downloaded} 字节`);
+  }
+  if (hash.digest('hex') !== artifact.checksum.toLowerCase()) {
+    throw new Error('SHA-256 校验失败，已拒绝安装该文件');
+  }
 }
 
 /**
@@ -1217,7 +1254,6 @@ async function preDownloadMuseBinaryOnWindows(tool) {
   const totalMB = (artifact.size / (1024 * 1024)).toFixed(1);
   sendLog('info', tool.id, `正在流式下载 Muse CLI ${version}（${totalMB} MB，支持系统代理）...`);
 
-  let writeStream = null;
   try {
     const res = await httpFetch(artifact.url, {
       signal: controller.signal,
@@ -1229,36 +1265,10 @@ async function preDownloadMuseBinaryOnWindows(tool) {
     }
     if (!res.ok) throw new Error(`下载失败（HTTP ${res.status}）`);
     assertTrustedHttpsUrl(res.url || artifact.url, 'Muse 安装包重定向地址');
-    const reader = res.body && res.body.getReader ? res.body.getReader() : null;
-    if (!reader) throw new Error('当前运行时不支持流式读取响应');
-
-    writeStream = fs.createWriteStream(stagingPath, { mode: 0o700 });
-    const hash = crypto.createHash('sha256');
-    let downloaded = 0;
+    if (!res.body) throw new Error('当前运行时不支持流式读取响应');
     let lastPct = -1;
     let lastLogAt = Date.now();
-
-    const writeChunk = (chunk) => new Promise((resolve, reject) => {
-      if (!writeStream.write(chunk)) {
-        writeStream.once('drain', resolve);
-        writeStream.once('error', reject);
-      } else {
-        resolve();
-      }
-    });
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const buf = Buffer.from(value);
-      downloaded += buf.byteLength;
-      if (downloaded > artifact.size) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`下载体积超出清单声明（期望 ${artifact.size} 字节）`);
-      }
-      hash.update(buf);
-      await writeChunk(buf);
-
+    await writeMuseArtifact(res.body, stagingPath, artifact, controller.signal, downloaded => {
       const pct = Math.min(100, Math.floor((downloaded * 100) / artifact.size));
       const now = Date.now();
       if (pct >= lastPct + 5 || (pct !== lastPct && now - lastLogAt >= 4000)) {
@@ -1267,21 +1277,7 @@ async function preDownloadMuseBinaryOnWindows(tool) {
         const doneMB = (downloaded / (1024 * 1024)).toFixed(1);
         sendLog('info', tool.id, `下载进度: ${pct}% (${doneMB} MB / ${totalMB} MB)`);
       }
-    }
-
-    await new Promise((resolve, reject) => {
-      writeStream.once('error', reject);
-      writeStream.end(resolve);
     });
-    writeStream = null;
-
-    if (downloaded !== artifact.size) {
-      throw new Error(`文件大小不匹配：期望 ${artifact.size} 字节，实际 ${downloaded} 字节`);
-    }
-    const actualSha = hash.digest('hex').toLowerCase();
-    if (actualSha !== artifact.checksum.toLowerCase()) {
-      throw new Error('SHA-256 校验失败，已拒绝安装该文件');
-    }
 
     await renameWithRetry(stagingPath, targetBinary);
     await fs.promises.writeFile(path.join(installDir, '.muse-release-info.json'), channelText, 'utf-8');
@@ -1301,9 +1297,6 @@ async function preDownloadMuseBinaryOnWindows(tool) {
     sendLog('success', tool.id, `Muse CLI ${version} 二进制下载并 SHA-256 校验通过，继续执行官方脚本配置启动器与 PATH...`);
     return { handled: true };
   } catch (err) {
-    if (writeStream) {
-      try { writeStream.destroy(); } catch { /* ignore */ }
-    }
     await fs.promises.unlink(stagingPath).catch(() => {});
     if (isQuitting || (err && err.name === 'AbortError')) {
       return { handled: false, fatalError: isQuitting ? '应用正在退出，已中断下载' : `Muse 二进制下载超时（${timeoutMs / 1000}s）` };
@@ -1319,9 +1312,10 @@ async function preDownloadMuseBinaryOnWindows(tool) {
  * 执行单个工具的安装或更新
  * @param {string} toolId - 工具 ID
  * @param {'安装'|'更新'} [actionLabel] - 操作展示文案
+ * @param {boolean} [moreInBatch] - 后续是否还有安装任务
  * @returns {Promise<object>} { success, code?, message? }
  */
-async function doInstallOrUpdate(toolId, actionLabel = '安装') {
+async function doInstallOrUpdate(toolId, actionLabel = '安装', moreInBatch = false) {
   const tools = getAllTools();
   const tool = tools.find(t => t.id === toolId);
   if (!tool) throw new Error('未知工具');
@@ -1392,7 +1386,8 @@ async function doInstallOrUpdate(toolId, actionLabel = '安装') {
     }
 
     // ===== npm 安装类工具：先查询当前 registry（含 npm view 回退），再安装不可变的精确版本 =====
-    const versionInfo = await resolveNpmLatestVersion(tool.pkg);
+    const registry = currentRegistry;
+    const versionInfo = await resolveNpmLatestVersion(tool.pkg, registry);
     const exactVersion = versionInfo.latest && parseSemver(versionInfo.latest)
       ? String(versionInfo.latest).trim().replace(/^v/i, '')
       : null;
@@ -1401,12 +1396,12 @@ async function doInstallOrUpdate(toolId, actionLabel = '安装') {
       sendLog('error', tool.id, message);
       return { success: false, message };
     }
-    const npmArgs = ['install', '-g', `${tool.pkg}@${exactVersion}`, `--registry=${currentRegistry}`];
+    const npmArgs = ['install', '-g', `${tool.pkg}@${exactVersion}`, `--registry=${registry}`];
     const shellCmd = isWin ? 'cmd.exe' : 'npm';
     const shellArgs = isWin ? ['/d', '/c', 'npm', ...npmArgs] : npmArgs;
     const childEnv = isWin
-      ? buildWindowsPowerShellEnv({ ...process.env, NPM_CONFIG_REGISTRY: currentRegistry })
-      : { ...process.env, NPM_CONFIG_REGISTRY: currentRegistry };
+      ? buildWindowsPowerShellEnv({ ...process.env, NPM_CONFIG_REGISTRY: registry })
+      : { ...process.env, NPM_CONFIG_REGISTRY: registry };
 
     return await runStreamingCommand(tool, shellCmd, shellArgs, childEnv, {
       action: actionLabel,
@@ -1415,6 +1410,8 @@ async function doInstallOrUpdate(toolId, actionLabel = '安装') {
     });
   } finally {
     activeToolOps.delete(tool.id);
+    // 原生安装器可能修改 PATH。连续 npm 操作共用全局目录，结束后统一刷新。
+    if (tool.installScript || !moreInBatch) await refreshProcessPath({ force: true });
   }
 }
 
@@ -1752,6 +1749,8 @@ registerTrustedIpcHandler('check-versions', async () => {
   }
   lastCheckBatchAt = now;
   const runId = beginCheckRun();
+  const registry = currentRegistry;
+  const seq = ++latestToolSeq;
   activeCheckBatches++;
   try {
     await refreshProcessPath();
@@ -1759,7 +1758,7 @@ registerTrustedIpcHandler('check-versions', async () => {
     const results = await Promise.all(tools.map(async (tool) => {
       if (!isCurrentCheckRun(runId, activeCheckRunId)) return null;
       const result = await runLimitedCheck(() => isCurrentCheckRun(runId, activeCheckRunId)
-        ? checkToolSafely(tool)
+        ? checkToolSafely(tool, { registry, seq })
         : null);
       if (!result) return null;
       if (isCurrentCheckRun(runId, activeCheckRunId) && mainWindow && !mainWindow.isDestroyed()) {
@@ -1775,24 +1774,20 @@ registerTrustedIpcHandler('check-versions', async () => {
 
 // 检测单个工具版本：不递增 activeCheckRunId（避免打断正在进行的全量检测或并发单工具刷新），由结果中的 seq 保证新旧顺序
 registerTrustedIpcHandler('check-version', async (event, toolId) => {
+  const registry = currentRegistry;
+  const seq = ++latestToolSeq;
   await refreshProcessPath();
   const tools = getAllTools();
   const tool = tools.find(t => t.id === toolId);
   if (!tool) throw new Error('未知工具');
-  return runLimitedCheck(() => checkToolSafely(tool));
+  return runLimitedCheck(() => checkToolSafely(tool, { registry, seq }));
 });
 
-registerTrustedIpcHandler('update-tool', async (event, toolId) => {
-  const result = await doInstallOrUpdate(toolId, '更新');
-  await refreshProcessPath({ force: true });
-  return result;
-});
+registerTrustedIpcHandler('update-tool', (event, toolId, moreInBatch) =>
+  doInstallOrUpdate(toolId, '更新', moreInBatch === true));
 
-registerTrustedIpcHandler('install-tool', async (event, toolId) => {
-  const result = await doInstallOrUpdate(toolId, '安装');
-  await refreshProcessPath({ force: true });
-  return result;
-});
+registerTrustedIpcHandler('install-tool', (event, toolId, moreInBatch) =>
+  doInstallOrUpdate(toolId, '安装', moreInBatch === true));
 
 registerTrustedIpcHandler('uninstall-tool', async (event, toolId) => {
   const result = await doUninstall(toolId);
@@ -1807,18 +1802,19 @@ registerTrustedIpcHandler('get-registries', () => REGISTRIES);
 registerTrustedIpcHandler('get-current-registry', () => currentRegistry);
 
 registerTrustedIpcHandler('set-registry', async (event, url) => {
+  if (activeToolOps.size || activeCheckBatches) {
+    return { success: false, message: '请等当前工具任务完成后再切换镜像源' };
+  }
   if (!isValidRegistryUrl(url)) {
     const message = '无效的镜像源 URL，请使用无凭据/查询参数的 HTTPS 地址';
     return { success: false, message };
   }
   const normalized = url.trim().endsWith('/') ? url.trim() : `${url.trim()}/`;
-  const prevRegistry = currentRegistry;
-  currentRegistry = normalized;
   try {
     await saveSettings({ registry: normalized });
+    currentRegistry = normalized;
     return { success: true, registry: normalized };
   } catch (err) {
-    currentRegistry = prevRegistry;
     return { success: false, message: `保存镜像源配置失败：${err.message}` };
   }
 });

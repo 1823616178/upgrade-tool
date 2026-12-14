@@ -107,7 +107,7 @@ function createMockElement(tagName = 'div', id = '') {
   return el;
 }
 
-function createRendererHarness(apiOverrides = {}) {
+function createRendererHarness(apiOverrides = {}, storage = new Map()) {
   const elementsById = new Map();
   const getEl = (id, tag = 'div') => {
     if (!elementsById.has(id)) {
@@ -193,7 +193,7 @@ function createRendererHarness(apiOverrides = {}) {
     requestAnimationFrame: (fn) => { fn(); return 1; },
     cancelAnimationFrame: () => {},
     getComputedStyle: () => ({ paddingBottom: '20', rowGap: '18', gap: '18' }),
-    localStorage: { getItem: () => null, setItem: () => {} },
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     CSS: { escape: (s) => String(s) },
     HTMLButtonElement: MockHTMLButtonElement,
     window: {
@@ -226,6 +226,8 @@ globalThis.__test = {
   classifyTool,
   uninstallTool,
   installAll,
+  updateAll,
+  switchRegistry,
   updateTool,
   refreshSingleCard,
   renderSkeletonFromTools,
@@ -245,7 +247,13 @@ globalThis.__test = {
   getStatsFilter: () => statsFilter,
   setStatsFilter: (v) => { statsFilter = v; },
   setLatestCheckRunId: (v) => { latestCheckRunId = v; },
-  bindLogListener
+  bindLogListener,
+  checkVersions,
+  showGlobalLoading,
+  updateGlobalLoading,
+  hideGlobalLoading,
+  minimizeGlobalLoading,
+  isGlobalLoadingVisible
 };
 `);
 
@@ -311,6 +319,88 @@ async function run() {
 
     await test.installAll();
     assert.deepStrictEqual(installedIds, ['missing-cli']);
+  });
+
+  await runCase('batch counts false results and thrown errors, then rechecks after the last operation', async () => {
+    const events = [];
+    const { test, getEl } = createRendererHarness({
+      updateTool: async (id, more) => {
+        events.push([id, more]);
+        if (id === 'broken') throw new Error('offline');
+        return { success: id === 'good', message: 'timeout' };
+      },
+      checkVersion: async id => {
+        events.push(['recheck', id]);
+        return { id, name: id, seq: 2, installed: true };
+      }
+    });
+    test.setToolsData(['bad', 'broken', 'good'].map(id => ({ id, name: id, needsUpdate: true })));
+    const batch = test.updateAll();
+    assert.strictEqual(getEl('select-registry').disabled, true);
+    assert.strictEqual((await test.switchRegistry('https://b.example/')).success, false);
+    await batch;
+    assert.strictEqual(getEl('select-registry').disabled, false);
+    assert.deepStrictEqual(events, [
+      ['bad', true], ['broken', true], ['good', false],
+      ['recheck', 'bad'], ['recheck', 'broken'], ['recheck', 'good']
+    ]);
+    const last = test.getLogEntries().at(-1);
+    assert.strictEqual(last.type, 'error');
+    assert.match(last.message, /成功 1 个，失败 2 个.*bad.*timeout.*broken.*offline/);
+    const failed = createRendererHarness({ installTool: async () => ({ success: false }) });
+    failed.test.setToolsData([{ id: 'bad', name: 'bad', notFound: true }]);
+    await failed.test.installAll();
+    assert.strictEqual(failed.test.getLogEntries().at(-1).type, 'error');
+    assert.match(failed.test.getLogEntries().at(-1).message, /成功 0 个，失败 1 个/);
+  });
+
+  await runCase('unknown local version does not count as latest or missing', async () => {
+    const { test } = createRendererHarness();
+    const state = test.classifyTool({
+      installed: true, currentVersion: 'custom-build', latestVersion: '1.0.0', unknownVersion: true
+    });
+    assert.strictEqual(state.stat, 'error');
+    assert.strictEqual(state.canInstall, false);
+    assert.match(state.statusText, /无法识别/);
+  });
+
+  await runCase('warm startup shows a read-only preview until fresh results arrive', async () => {
+    const storage = new Map();
+    const tool = { id: 'demo', name: 'Demo' };
+    const registry = 'https://registry.npmjs.org/';
+    const preview = { current: '1.0.0', latest: '2.0.0', registry, checkedAt: Date.now() };
+    const api = {
+      getTools: async () => [tool],
+      checkVersions: async () => ({ runId: 0, results: [{
+        ...tool, preview, needsUpdate: true, currentVersion: 'private output 1.0.0', seq: 8
+      }] })
+    };
+    const cold = createRendererHarness(api, storage);
+    await cold.test.init();
+    const [key, data] = [...storage][0];
+    assert(!data.includes('private output'));
+    let finish;
+    const started = new Promise(resolve => {
+      api.checkVersions = () => new Promise(done => { finish = done; resolve(); });
+    });
+    const warm = createRendererHarness(api, storage);
+    const session = warm.test.init();
+    await started;
+    assert.strictEqual(warm.test.isGlobalLoadingVisible(), false);
+    assert.strictEqual(warm.test.getToolsData().length, 0);
+    assert.strictEqual(warm.getEl('btn-update-all').disabled, true);
+    assert.match(warm.getEl('tools-grid').children[0].innerHTML, /上次检测.*1\.0\.0.*2\.0\.0/s);
+    finish({ runId: 0, results: [{ ...tool, installed: true, currentVersion: '3.0.0', seq: 1 }] });
+    await session;
+    assert.strictEqual(warm.test.getToolsData()[0].currentVersion, '3.0.0');
+    for (const stale of [{ ...preview, checkedAt: 1 }, { ...preview, registry: 'https://other.example/' }]) {
+      storage.set(key, JSON.stringify([[tool.id, stale]]));
+      const next = createRendererHarness(api, storage);
+      assert.strictEqual(await next.test.renderSkeletonFromTools(), false);
+      assert.doesNotMatch(next.getEl('tools-grid').children[0].innerHTML, /上次检测/);
+    }
+    storage.set(key, '{bad-json');
+    assert.strictEqual(await createRendererHarness(api, storage).test.renderSkeletonFromTools(), false);
   });
 
   await runCase('mergeToolResult preserves newer single-tool seq over stale batch result', async () => {
@@ -466,6 +556,132 @@ async function run() {
     assert.strictEqual(speedBox.style.display, 'block');
     assert.match(speedBox.innerHTML, /ping-row-selected/);
     assert.match(speedBox.innerHTML, /已切换/);
+  });
+
+  await runCase('SwordArrayLoading builds 100 3D flying swords that fly from deep distance into orthonormal formation', async () => {
+    const sword3d = require(path.join(__dirname, '..', 'lib', 'sword-array-loading.js'));
+    assert.strictEqual(sword3d.SWORD_COUNT, 100);
+    const tierSum = sword3d.FORMATION_TIERS.reduce((acc, t) => acc + t.count, 0);
+    assert.strictEqual(tierSum, 100);
+
+    // 校验 3D 飞剑模型顶点、外法线与 4 种材质齐全
+    const mesh = sword3d.createSwordMeshData();
+    assert.ok(mesh.vertexCount >= 180 && mesh.vertexCount % 3 === 0);
+    const matIds = new Set();
+    for (let i = 0; i < mesh.vertices.length; i += 8) {
+      for (let k = 0; k < 8; k++) assert.ok(Number.isFinite(mesh.vertices[i + k]), 'vertex values must be finite');
+      const nLen = Math.hypot(mesh.vertices[i + 3], mesh.vertices[i + 4], mesh.vertices[i + 5]);
+      assert.ok(Math.abs(nLen - 1) < 1e-3, 'surface normal must be normalized');
+      matIds.add(mesh.vertices[i + 6]);
+    }
+    assert.deepStrictEqual([...matIds].sort((a, b) => a - b), [0, 1, 2, 3]);
+
+    // 校验 100 把飞剑均从远处 (z < -70) 飞入并最终结成剑阵，且 3D 正交基底严格无 NaN / 镜像翻转
+    const swords = sword3d.createSwordSpecs(12345);
+    assert.strictEqual(swords.length, 100);
+    for (const sw of swords) {
+      assert.ok(sw.startZ < -70, `sword ${sw.index} should start far away in 3D depth`);
+    }
+    // 中途飞行阶段
+    for (const sw of swords) {
+      sword3d.stepSword(sw, 0.85, true, 0, 0, 0);
+      assert.ok(Number.isFinite(sw.x) && Number.isFinite(sw.y) && Number.isFinite(sw.z));
+      const det = sw.rx * (sw.uy * sw.fz - sw.uz * sw.fy)
+        - sw.ry * (sw.ux * sw.fz - sw.uz * sw.fx)
+        + sw.rz * (sw.ux * sw.fy - sw.uy * sw.fx);
+      assert.ok(Math.abs(det - 1) < 1e-3, `flight orientation matrix must be right-handed orthonormal (det=${det})`);
+    }
+    // 全部结阵阶段 (t = 3.5s)
+    let lockedCount = 0;
+    for (const sw of swords) {
+      sword3d.stepSword(sw, 3.5, true, 0, 0, 0);
+      if (sw.locked) lockedCount++;
+      assert.ok(sw.z > -6 && sw.z < 4, `locked sword ${sw.index} should reside inside 3D formation depth`);
+    }
+    assert.strictEqual(lockedCount, 100);
+
+    // 校验在同步 requestAnimationFrame + 2D 3D投影回退环境下不会递归溢出且生命周期正常
+    const noop = () => {};
+    const mockCtx2d = {
+      clearRect: noop, save: noop, restore: noop, beginPath: noop, moveTo: noop,
+      lineTo: noop, closePath: noop, stroke: noop, fill: noop,
+      strokeStyle: '', fillStyle: '', lineWidth: 1, globalCompositeOperation: 'source-over'
+    };
+    const mockCanvas = {
+      width: 0, height: 0,
+      getBoundingClientRect: () => ({ width: 960, height: 640 }),
+      getContext: (kind) => (kind === '2d' ? mockCtx2d : null),
+      addEventListener: noop, removeEventListener: noop
+    };
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = (fn) => { fn(16); return 1; };
+    globalThis.cancelAnimationFrame = noop;
+    try {
+      const phases = [];
+      const engine = sword3d.createSwordArrayEngine(mockCanvas, { onPhaseChange: (p) => phases.push(p) });
+      assert.ok(engine, 'engine should initialize with native 3D canvas2d fallback');
+      assert.strictEqual(engine.getMode(), 'canvas2d-3d');
+      assert.strictEqual(engine.getSwordCount(), 100);
+      engine.start();
+      assert.strictEqual(engine.isRunning(), true);
+      assert.ok(phases.length >= 1);
+      engine.pulse();
+      engine.stop();
+      assert.strictEqual(engine.isRunning(), false);
+      engine.destroy();
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCaf;
+    }
+  });
+
+  await runCase('global loading overlay tracks checkVersions progress, ref-counts tokens, and supports minimize', async () => {
+    let resolveCheck;
+    const { test, getEl, ipcCallbacks } = createRendererHarness({
+      getTools: async () => [
+        { id: 'claude', name: 'Claude Code' },
+        { id: 'codex', name: 'Codex CLI' }
+      ],
+      checkVersions: () => new Promise((resolve) => { resolveCheck = resolve; })
+    });
+    test.bindLogListener();
+    await test.renderSkeletonFromTools();
+
+    const checkPromise = test.checkVersions();
+    const overlay = getEl('global-loading-overlay');
+    assert.strictEqual(test.isGlobalLoadingVisible(), true);
+    assert.strictEqual(overlay.getAttribute('aria-hidden'), 'false');
+
+    ipcCallbacks.checkRunStarted(7);
+    ipcCallbacks.toolChecked({
+      runId: 7,
+      result: { id: 'claude', name: 'Claude Code', installed: true, currentVersion: '1.0.0', latestVersion: '1.0.0', seq: 1 }
+    });
+    assert.strictEqual(getEl('sword-loading-progress-text').textContent, '1 / 2');
+    assert.match(getEl('sword-loading-detail').textContent, /Claude Code/);
+
+    resolveCheck({
+      runId: 7,
+      results: [
+        { id: 'claude', name: 'Claude Code', installed: true, currentVersion: '1.0.0', latestVersion: '1.0.0', seq: 1 },
+        { id: 'codex', name: 'Codex CLI', installed: true, currentVersion: '2.0.0', latestVersion: '2.0.0', seq: 2 }
+      ]
+    });
+    await checkPromise;
+    assert.strictEqual(test.isGlobalLoadingVisible(), false);
+    assert.strictEqual(overlay.getAttribute('aria-hidden'), 'true');
+
+    // 验证引用计数与后台最小化逻辑
+    const t1 = test.showGlobalLoading({ title: '任务一', allowMinimize: true });
+    const t2 = test.showGlobalLoading({ title: '任务二', allowMinimize: true });
+    assert.strictEqual(test.isGlobalLoadingVisible(), true);
+    test.hideGlobalLoading(t1, { immediate: true });
+    assert.strictEqual(test.isGlobalLoadingVisible(), true, 'overlay stays visible while second token is active');
+    test.minimizeGlobalLoading();
+    assert.strictEqual(test.isGlobalLoadingVisible(), false, 'minimize hides overlay immediately');
+    test.hideGlobalLoading(t2, { immediate: true });
+    assert.strictEqual(test.isGlobalLoadingVisible(), false);
   });
 
   if (failed > 0) {
